@@ -48,7 +48,11 @@ namespace Unity.Pipeline.Editor.Commands.Materials
                 // rawRenderQueue is -1 when the material inherits from the shader and a positive
                 // integer when explicitly overridden — returning the raw value preserves the
                 // round-trip contract with set_material_properties renderQueue:-1 (inherit).
+#if UNITY_6000_0_OR_NEWER
                 RenderQueue = mat.rawRenderQueue,
+#else
+                RenderQueue = new SerializedObject(mat).FindProperty("m_CustomRenderQueue").intValue,
+#endif
                 EnabledKeywords = GetEnabledKeywords(mat),
             };
 
@@ -227,8 +231,8 @@ namespace Unity.Pipeline.Editor.Commands.Materials
 
         /// <summary>
         /// Read the material's enabled keyword set. Uses <see cref="Material.enabledKeywords"/>
-        /// (LocalKeyword[]) which is the supported API on the package's min Unity version (Unity 6 /
-        /// 6000.0); the legacy <c>shaderKeywords</c> string[] is deprecated.
+        /// (LocalKeyword[]) available since Unity 2022.1; the legacy <c>shaderKeywords</c> string[]
+        /// is deprecated.
         /// </summary>
         private static List<string> GetEnabledKeywords(Material mat)
         {

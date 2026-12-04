@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [0.9.1-exp.1] - 2026-10-22
 
+### Fork compatibility
+
+- Retain Unity 2022.3 support with legacy analytics, console counts, PhysicMaterial, and raw material render queue adapters.
+- Keep bundled compiler plugin metadata readable by Unity 2022.3 and require Test Framework 1.3.9+ for async tests.
+
 ### Changed
 
 - `[CliCommand(name, description)]` reads a dotted name as group and name (`"animation.skeleton.set_bone"`), and is no longer obsolete.
