@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
+#if UNITY_6000_5_OR_NEWER
+using Unity.Scripting.LifecycleManagement;
+#endif
 
 namespace Unity.Pipeline.Editor.Console
 {
@@ -17,6 +20,9 @@ namespace Unity.Pipeline.Editor.Console
     /// Reflection rather than a direct reference, because LogEntries is internal. Any failure
     /// disables this permanently for the session and callers report the console as unseeded.
     /// </summary>
+#if UNITY_6000_5_OR_NEWER
+    [NoAutoStaticsCleanup]
+#endif
     static class EditorConsoleEntries
     {
         // ConsoleMode bits from Unity's native EditorMonoConsole (mirrored by the internal
@@ -45,6 +51,7 @@ namespace Unity.Pipeline.Editor.Console
         static readonly FieldInfo k_CallstackStartField;
 
         static bool s_Disabled;
+        static bool s_CountsDisabled;
 
         /// <summary>An entry as it stands in the Editor console.</summary>
         internal struct Entry
@@ -185,11 +192,14 @@ namespace Unity.Pipeline.Editor.Console
         internal static bool TryGetCounts(out int errors, out int warnings, out int logs)
         {
             errors = warnings = logs = 0;
-            if (k_GetCountsByType == null)
+            if (s_CountsDisabled)
                 return false;
 
             try
             {
+                if (k_GetCountsByType == null)
+                    throw new MissingMethodException("UnityEditor.LogEntries", "GetCountsByType");
+
                 var counts = new object[] { 0, 0, 0 };
                 k_GetCountsByType.Invoke(null, counts);
                 errors = (int)counts[0];
@@ -197,8 +207,10 @@ namespace Unity.Pipeline.Editor.Console
                 logs = (int)counts[2];
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                s_CountsDisabled = true;
+                Debug.LogWarning($"[Pipeline] Cannot read Editor console counts; console ground truth will not be updated: {ex.Message}");
                 return false;
             }
         }

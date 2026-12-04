@@ -231,8 +231,8 @@ namespace Unity.Pipeline.Editor.Commands.Materials
 
         /// <summary>
         /// Read the material's enabled keyword set. Uses <see cref="Material.enabledKeywords"/>
-        /// (LocalKeyword[]) which is the supported API on the package's min Unity version (Unity 6 /
-        /// 6000.0); the legacy <c>shaderKeywords</c> string[] is deprecated.
+        /// (LocalKeyword[]) available since Unity 2022.1; the legacy <c>shaderKeywords</c> string[]
+        /// is deprecated.
         /// </summary>
         private static List<string> GetEnabledKeywords(Material mat)
         {
