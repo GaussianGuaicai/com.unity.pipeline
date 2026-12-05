@@ -144,7 +144,7 @@ namespace Unity.Pipeline.Editor
                     var separator = summary.EndsWith(".") || summary.EndsWith("!") || summary.EndsWith("?") ? " " : ". ";
                     throw new CommandUnavailableException(command.FullName, CommandUnavailableReason.BlockedByDialog,
                         $"A modal dialog is currently open and blocking the main thread: {summary}{separator}" +
-                        "Poll GET /api/dialog for details, or retry once it is dismissed.",
+                        "Retry once it is dismissed.",
                         openDialogs);
                 }
             }
@@ -173,7 +173,7 @@ namespace Unity.Pipeline.Editor
                 return null;
 
             return "The Editor is still settling after startup (importing assets / compiling scripts), " +
-                   "so main-thread commands are not serviceable yet. Retry shortly, or poll /api/status until it reports 'ready'.";
+                   "so main-thread commands are not serviceable yet. Retry once it is ready.";
         }
 
         /// <summary>

@@ -8,7 +8,7 @@ namespace Unity.Pipeline.Models
     /// the cursor needed to fetch the next page.
     /// </summary>
     [Serializable]
-    public class ConsoleLogResponse
+    internal class ConsoleLogResponse
     {
         /// <summary>
         /// The matching entries, oldest first, after applying the level filter, <c>since</c> cursor,
@@ -29,7 +29,7 @@ namespace Unity.Pipeline.Models
 
         /// <summary>
         /// Identifies the capture session <see cref="Cursor"/> belongs to. A "--follow" client
-        /// passes this back as <c>since_session</c> alongside <c>since</c>; a cursor from a
+        /// passes this back as <c>since-session</c> alongside <c>since</c>; a cursor from a
         /// different session is refused rather than silently misapplied.
         /// </summary>
         [JsonProperty("session")]
@@ -82,7 +82,7 @@ namespace Unity.Pipeline.Models
     /// still shows.
     /// </summary>
     [Serializable]
-    public class ConsoleLevelCounts
+    internal class ConsoleLevelCounts
     {
         /// <summary>
         /// Retained entries at error severity. Unity's Error, Exception and Assert log types all

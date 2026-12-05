@@ -1,3 +1,7 @@
+---
+uid: index
+---
+
 # Pipeline Documentation
 
 `com.unity.pipeline` lets a client — CLI, CI, or an agent — drive a running Unity Editor (or a
@@ -9,38 +13,14 @@ development Player) over a local HTTP API by executing registered commands.
 |------|----------------|
 | [Creating commands](creating-commands.md) | The command-authoring API: `[CliGroupCommand]`/`[CliArg]`, groups and names, the handler + response pattern, the `MainThreadRequired` flag and the `runtime` tag. |
 | [Creating authoring commands](authoring-commands.md) | Building content-authoring commands: the authoring root sandbox, `ObjectRef` in / `AuthoringResult` out, and undo grouping — with a worked example for a new content type. |
-| [Safety & mutations](safety-and-mutations.md) | Conventions shared by state-changing commands: the `confirm`/`dry_run` gate, Undo grouping via `AuthoringUndoScope`, and the path sandbox. |
+| [Safety & mutations](safety-and-mutations.md) | Conventions shared by state-changing commands: the `confirm`/`dry-run` gate, Undo grouping via `AuthoringUndoScope`, and the path sandbox. |
 | [Connectivity](connectivity.md) | How servers bind the loopback address, the port ranges, the port/descriptor file, and the bearer-token auth workflow. |
 | [Runtime connection & setup](runtime-setup.md) | Running the server in a Player via Project Settings → Pipeline → Runtime, and how the build gating works. |
 | [Reloading code](method-reload.md) | Updating `[MethodReload]` methods in a running game: the `Assembly.Load` and interpreter backends, supported changes, the watcher, and how the woven dispatch works. |
+| [Scene Preview](scene-preview.md) | Building a content archive for any asset on demand and loading it in a player: the preview build profile and preview assemblies settings, `PreviewSceneArtifactImporter`, and `ContentArchiveLoader`. |
 | [Tests architecture](testing.md) | Writing command tests via `PipelineClient` (over HTTP) and via direct command calls. |
 | [Analytics](analytics.md) | The three usage events the Editor server reports, what each field means, and what is deliberately not collected. |
 | [Samples](samples.md) | Where the samples live (`com.unity.pipeline.samples`), how to add the package and import a sample, and what each one demonstrates. |
-
-## Command reference
-
-Commands are organised in groups. Run one with `unity command <group> <name>`, and list a group's commands with `unity command <group>`. In a JSON request or a batch operation a command is named the same way, `<group> <name>`.
-
-| Page | Commands |
-|------|----------|
-| [Batch command](commands/batch.md) | Run several commands in one transactional request, with cross-operation references and atomic Undo (`job batch`). |
-| [Asset & file commands](commands/assets-and-files.md) | Create / import / move / copy / rename / delete / find assets, import settings, folders, text files. |
-| [Scene commands](commands/scenes.md) | Create / open / save scenes, build-settings list, hierarchy, active scene. |
-| [GameObject & component commands](commands/gameobjects-and-components.md) | Create / find / transform / parent / tag / layer GameObjects; add / remove / read / set components. |
-| [Prefab commands](commands/prefabs.md) | Create, instantiate, variant, apply / revert overrides, unpack, edit prefab contents. |
-| [Script commands](commands/scripts.md) | Create and attach scripts; get / set serialized fields; compile and run project entry points in memory (`script run`). |
-| [Animation commands](commands/animation.md) | Create AnimationClips (+ curves), AnimatorControllers (parameters / layers / states / transitions), and Timeline assets. |
-| [Material & shader commands](commands/materials.md) | Read / set material shader properties and keywords; list and introspect shaders. |
-| [Baking commands](commands/baking.md) | Bake / clear lighting, NavMesh, and occlusion culling (async — poll the matching `bake_status`). |
-| [Navigation & selection commands](commands/navigation.md) | Read / set the Editor selection; run Unity Search queries. |
-| [Capture commands](commands/capture.md) | Screenshot the game / scene view and capture UI Toolkit visual elements. |
-| [Wait commands](commands/wait.md) | Wait on the server for a condition instead of polling: `job wait`, `job wait_status`, `job wait_cancel`. |
-| [Build, compilation & test commands](commands/build-and-compilation.md) | Build the Player, switch build target, read/write build settings, list targets/profiles, recompile scripts, and run tests (async — poll the matching status command). |
-| [Project settings commands](commands/project-settings.md) | Read / change Audio, Graphics, Input, Physics, Player, Quality, Tags & Layers, and Time settings (`get` and `set` in each `settings.*` group, gated by `confirm`/`dry_run`). |
-| [Package Manager commands](commands/package-manager.md) | List / search / add / remove / resolve UPM packages and poll operation status. |
-| [Editor lifecycle & observability commands](commands/editor-lifecycle-and-observability.md) | Play / stop / pause, focus, menus, screenshots, console logs, performance stats, authoring root. |
-| [Multiplayer Play Mode & instance commands](commands/multiplayer-play-mode.md) | Drive Play Mode Scenarios (main Editor + virtual players), author scenario assets, and discover clone instances to drive each one. |
-| [Runtime commands](commands/runtime.md) | Player-side commands: status, quit, frame rate, time scale, log, console, eval, code reload. |
 
 ## Command index
 
@@ -116,6 +96,7 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`script attach`](commands/scripts.md#script-attach) | Attach a MonoBehaviour by type / asset. |
 | [`component set_field`](commands/scripts.md#component-set_field) | Set a serialized field on a component / asset. |
 | [`component get_fields`](commands/scripts.md#component-get_fields) | Read serialized fields. |
+| [`script eval`](commands/scripts.md#script-eval) | Compile and run a C# script, inline or from a file, with `await` support. Editor and Player. |
 | [`script run`](commands/scripts.md#script-run) | Compile a project `.cs` file in memory (no domain reload) and run a named static entry point — the builder-pattern path for bulk construction. |
 
 ### Animation commands
@@ -217,6 +198,8 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`settings.graphics set`](commands/project-settings.md#settingsgraphics-set) | Set the default render pipeline (needs confirm). |
 | [`settings.input get`](commands/project-settings.md#settingsinput-get) | Read legacy Input Manager axes. |
 | [`settings.input set`](commands/project-settings.md#settingsinput-set) | Tune a legacy input axis (needs confirm). |
+| [`settings.multiplayer_roles get`](commands/project-settings.md#settingsmultiplayer_roles-get) | Read Multiplayer Roles settings (6000.6+). |
+| [`settings.multiplayer_roles set`](commands/project-settings.md#settingsmultiplayer_roles-set) | Enable roles, safety checks and server stripping (needs confirm; 6000.6+). |
 | [`settings.physics get`](commands/project-settings.md#settingsphysics-get) | Read Physics settings. |
 | [`settings.physics set`](commands/project-settings.md#settingsphysics-set) | Change Physics settings (needs confirm). |
 | [`settings.player get`](commands/project-settings.md#settingsplayer-get) | Read PlayerSettings. |
@@ -252,7 +235,7 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`editor status`](commands/editor-lifecycle-and-observability.md#editor-status) | Detailed Editor status. |
 | [`editor focus`](commands/editor-lifecycle-and-observability.md#editor-focus) | Bring the Editor to the foreground. |
 | [`editor invoke_menu`](commands/editor-lifecycle-and-observability.md#editor-invoke_menu) | Execute (or list) Editor menu items. |
-| [`capture screenshot`](commands/editor-lifecycle-and-observability.md#capture-screenshot) | Capture Scene / Game view to a PNG file. |
+| [`editor quit`](commands/editor-lifecycle-and-observability.md#editor-quit) | Quit the Editor, saving or discarding unsaved changes. |
 | [`editor set_auto_tick`](commands/editor-lifecycle-and-observability.md#editor-set_auto_tick) | Keep the editor ticking while unfocused. |
 | [`diagnostics get_performance`](commands/editor-lifecycle-and-observability.md#diagnostics-get_performance) | Read render / memory / frame stats. |
 | [`diagnostics run_audit`](commands/editor-lifecycle-and-observability.md#diagnostics-run_audit) | Run a Project Auditor scan, producing a CSV of issues. |
@@ -260,6 +243,25 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`diagnostics report_evals`](commands/editor-lifecycle-and-observability.md#diagnostics-report_evals) | Ranked report of local eval-usage telemetry + command-coverage suggestions. |
 | [`authoring get_root`](commands/editor-lifecycle-and-observability.md#authoring-get_root) | Get the authoring-root folder. |
 | [`authoring set_root`](commands/editor-lifecycle-and-observability.md#authoring-set_root) | Set the authoring-root folder. |
+
+### Profiling & memory capture commands
+
+| Command | Description |
+|---------|-------------|
+| [`diagnostics profiler_targets`](commands/profiling-and-memory.md#diagnostics-profiler_targets) | List the Editor and connected Players the Profiler can connect to. |
+| [`diagnostics profiler_connect`](commands/profiling-and-memory.md#diagnostics-profiler_connect) | Point the Profiler connection at a target. |
+| [`diagnostics profiler_record`](commands/profiling-and-memory.md#diagnostics-profiler_record) | Record Profiler frames to a .data file. |
+| [`diagnostics profiler_record_stop`](commands/profiling-and-memory.md#diagnostics-profiler_record_stop) | Stop the recording early and save what was recorded. |
+| [`diagnostics profiler_record_status`](commands/profiling-and-memory.md#diagnostics-profiler_record_status) | Poll the recording; returns the .data path + frame counts. |
+| [`diagnostics profiler_session`](commands/profiling-and-memory.md#diagnostics-profiler_session) | Open a capture session on a saved .data capture, or list the open ones. |
+| [`diagnostics profiler_close`](commands/profiling-and-memory.md#diagnostics-profiler_close) | Close a capture session (or all of them). |
+| [`diagnostics profiler_summary`](commands/profiling-and-memory.md#diagnostics-profiler_summary) | Summarize a capture session: frame-time and GC statistics; rank frames by CPU, GC or GPU time and flag hiccups. |
+| [`diagnostics profiler_frame`](commands/profiling-and-memory.md#diagnostics-profiler_frame) | Break down one frame: bottleneck, hot path, top self-time and GC samples. |
+| [`diagnostics profiler_markers`](commands/profiling-and-memory.md#diagnostics-profiler_markers) | Aggregate CPU or GPU markers over a frame range. |
+| [`diagnostics profiler_counters`](commands/profiling-and-memory.md#diagnostics-profiler_counters) | List a capture's counters, or summarize chosen ones over a frame range. |
+| [`diagnostics profiler_sample`](commands/profiling-and-memory.md#diagnostics-profiler_sample) | Read one sample of a capture session, by marker path or sampleId, with its children's share of it. |
+| [`diagnostics memory_snapshot`](commands/profiling-and-memory.md#diagnostics-memory_snapshot) | Capture a memory snapshot to a .snap file. |
+| [`diagnostics memory_snapshot_status`](commands/profiling-and-memory.md#diagnostics-memory_snapshot_status) | Poll the snapshot; returns the .snap path + size. |
 
 ### Multiplayer Play Mode & instance commands
 
@@ -276,6 +278,21 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`editor.playmode remove_player`](commands/multiplayer-play-mode.md#editorplaymode-remove_player) | Remove a scenario player by id. |
 | [`editor.playmode list_instances`](commands/multiplayer-play-mode.md#editorplaymode-list_instances) | List running Editor instances (this Editor + its clones). |
 
+### Multiplayer Roles commands
+
+| Command | Description |
+|---------|-------------|
+| [`multiplayer.role get_active`](commands/multiplayer-roles.md#multiplayerrole-get_active) | Get the Editor's role and whether roles are enabled. |
+| [`multiplayer.role set_active`](commands/multiplayer-roles.md#multiplayerrole-set_active) | Set the role the Editor runs as in Play Mode. |
+| [`multiplayer.role get_game_object`](commands/multiplayer-roles.md#multiplayerrole-get_game_object) | Get the roles a GameObject is kept for. |
+| [`multiplayer.role set_game_object`](commands/multiplayer-roles.md#multiplayerrole-set_game_object) | Set the roles a GameObject is kept for. |
+| [`multiplayer.role get_component`](commands/multiplayer-roles.md#multiplayerrole-get_component) | Get the roles a component is kept for. |
+| [`multiplayer.role set_component`](commands/multiplayer-roles.md#multiplayerrole-set_component) | Set the roles a component is kept for. |
+| [`multiplayer.role get_build`](commands/multiplayer-roles.md#multiplayerrole-get_build) | Get the role a build profile builds for. |
+| [`multiplayer.role set_build`](commands/multiplayer-roles.md#multiplayerrole-set_build) | Set the role a build profile builds for. |
+| [`multiplayer.role list_component_types`](commands/multiplayer-roles.md#multiplayerrole-list_component_types) | List component types kept for specific roles project-wide. |
+| [`multiplayer.role set_component_type`](commands/multiplayer-roles.md#multiplayerrole-set_component_type) | Keep a component type for specific roles project-wide. |
+
 ### Runtime commands
 
 | Command | Description |
@@ -290,8 +307,6 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`console get`](commands/runtime.md#console-get) | Read captured console output. |
 | [`console status`](commands/runtime.md#console-status) | Console counters and compile-failure flag, without the entries. |
 | [`console clear`](commands/runtime.md#console-clear) | Clear the console / log buffer. |
-| [`script eval`](commands/runtime.md#script-eval) | Evaluate C# via Roslyn. |
-| [`script eval_file`](commands/runtime.md#script-eval_file) | Evaluate C# from a .cs file. |
 | [`script.methodreload reload`](commands/runtime.md#scriptmethodreload-reload) | Apply [MethodReload] edits from a file. |
 | [`script.methodreload reload_editor`](commands/runtime.md#scriptmethodreload-reload_editor) | Same, on the IlInterpreter backend (IL2CPP-safe). |
 | [`script.methodreload reload_player`](commands/runtime.md#scriptmethodreload-reload_player) | Compile in the Editor and push [MethodReload] edits to connected players (IL2CPP-safe). |
@@ -299,16 +314,21 @@ Every available command, grouped by area. Each entry is the command as typed on 
 | [`script.methodreload generate_link_xml`](commands/runtime.md#scriptmethodreload-generate_link_xml) | Generate the method-reload `link.xml` for IL2CPP device builds. |
 | [`script.methodreload cleanup`](commands/runtime.md#scriptmethodreload-cleanup) | Clear old method reload DLLs / registry. |
 
+### Pipeline commands
+
+| Command | Description |
+|---------|-------------|
+| [`pipeline progress`](commands/pipeline.md#pipeline-progress) | Progress of the running command. |
+| [`pipeline list_commands`](commands/pipeline.md#pipeline-list_commands) | List, filter and group the registered commands. |
+
 ### Batch command
 
 | Command | Description |
 |---------|-------------|
 | [`job batch`](commands/batch.md#job-batch) | Run multiple registered commands in one transactional request. |
 
-### Wait commands
+## Additional resources
 
-| Command | Description |
-|---------|-------------|
-| [`job wait`](commands/wait.md#job-wait) | Wait until a member condition holds, then optionally act in the same frame. |
-| [`job wait_status`](commands/wait.md#job-wait_status) | Get the status/result of an async wait (`job wait` with `async=true`). |
-| [`job wait_cancel`](commands/wait.md#job-wait_cancel) | Cancel an async wait. |
+- [Command reference](command-reference.md)
+- [Install a package by name](https://docs.unity3d.com/Manual/upm-ui-quick.html)
+- [Import the Pipeline samples](samples.md)

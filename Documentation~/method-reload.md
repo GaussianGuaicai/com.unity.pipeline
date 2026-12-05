@@ -77,7 +77,7 @@ unity command script.methodreload reload "<absolute path>/Spinner.cs" --pdb
 |-----|---------|---------|
 | `filename` | *(required)* | Source file containing `[MethodReload]` methods. |
 | `timeout` | `60` | Compilation timeout (seconds). |
-| `assemblyDir` | `null` | Optional directory to also save the compiled assembly to disk (default: in-memory only). |
+| `assembly-dir` | `null` | Optional directory to also save the compiled assembly to disk (default: in-memory only). |
 | `pdb` | `false` | Emit a portable PDB mapped to the original source so debugger breakpoints bind. Compiles unoptimized. |
 
 **Public members only.** The reloaded body may only access public members of its host type. The compiled code loads as a separate assembly and Mono enforces accessibility, so a private field or method would fail at dispatch; the reload rejects it up front with the offending members listed.
@@ -167,7 +167,7 @@ To push once without a watch, run `script.methodreload reload_player` directly (
 
 Every `[MethodReload]` method gets a small check woven in when your project builds: on each call it runs the latest reloaded body if one exists, otherwise the original. That is why edits apply without touching call sites, and why a reload only ever changes tagged methods.
 
-An applied reload compiles the edited source **in memory**; nothing is written to disk unless you pass `assemblyDir`. The result then either loads next to the original assembly (`Assembly.Load` backend, Mono only) or is executed by the interpreter (works everywhere, including IL2CPP).
+An applied reload compiles the edited source **in memory**; nothing is written to disk unless you pass `assembly-dir`. The result then either loads next to the original assembly (`Assembly.Load` backend, Mono only) or is executed by the interpreter (works everywhere, including IL2CPP).
 
 ## Supporting commands
 

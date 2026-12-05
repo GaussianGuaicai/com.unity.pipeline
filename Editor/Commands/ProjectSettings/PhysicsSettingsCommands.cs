@@ -14,17 +14,17 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         const string Domain = "physics";
         const string Group = "settings." + Domain;
 
-        [CliGroupCommand(Group, "Read Physics settings (gravity, solver iterations, bounce threshold).", MainThreadRequired = true, Tags = new[] { "settings/physics" })]
-        public static ProjectSettingsResponse Get() => ProjectSettingsCommand.Get(Domain, Read);
+        [CliGroupCommand(Group, "Read Physics settings (gravity, solver iterations, bounce threshold).", MainThreadRequired = true, Tags = new[] { "settings/physics" }, Effect = CommandEffect.ReadOnly)]
+        internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Change Physics settings. Requires confirm=true; use dry_run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/physics" })]
-        public static ProjectSettingsResponse Set(
+        [CliGroupCommand(Group, "Change Physics settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/physics" }, Effect = CommandEffect.Destructive)]
+        internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Fields to change; omitted fields are left unchanged.")] PhysicsSettingsInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
-            [CliArg("dry_run", "Preview the change without applying it.")] bool dryRun = false)
+            [CliArg("dry-run", "Preview the change without applying it.")] bool dryRun = false)
         {
             if (settings == null)
-                return ProjectSettingsResponse.Fail(Domain, "No 'settings' object provided.");
+                return ProjectSettingsCommand.Fail(cmd, ExitCode.InvalidUsage, "No 'settings' object provided.");
 
             var changes = new List<string>();
 
@@ -37,12 +37,12 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 changes.Add($"gravity {gravity} -> {newGravity}");
 
             if (settings.DefaultSolverIterations.HasValue && settings.DefaultSolverIterations.Value != Physics.defaultSolverIterations)
-                changes.Add($"defaultSolverIterations {Physics.defaultSolverIterations} -> {settings.DefaultSolverIterations.Value}");
+                changes.Add($"default-solver-iterations {Physics.defaultSolverIterations} -> {settings.DefaultSolverIterations.Value}");
             if (settings.BounceThreshold.HasValue && !Mathf.Approximately(settings.BounceThreshold.Value, Physics.bounceThreshold))
-                changes.Add($"bounceThreshold {Physics.bounceThreshold} -> {settings.BounceThreshold.Value}");
+                changes.Add($"bounce-threshold {Physics.bounceThreshold} -> {settings.BounceThreshold.Value}");
 
             if (changes.Count == 0)
-                return NoChanges();
+                return ProjectSettingsCommand.NoChanges(cmd, Domain, Read);
 
             var planText = "Set physics settings: " + string.Join("; ", changes);
 
@@ -54,14 +54,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 AssetDatabase.SaveAssets();
             }
 
-            return ProjectSettingsCommand.Apply(Domain, confirm, dryRun, settings, () => planText, Apply, Read);
-        }
-
-        static ProjectSettingsResponse NoChanges()
-        {
-            var response = ProjectSettingsCommand.Get(Domain, Read);
-            response.Message = "No changes specified; nothing to apply.";
-            return response;
+            return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read);
         }
 
         static Dictionary<string, object> Read()
@@ -69,11 +62,11 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
             var g = Physics.gravity;
             return new Dictionary<string, object>
             {
-                ["gravityX"] = g.x,
-                ["gravityY"] = g.y,
-                ["gravityZ"] = g.z,
-                ["defaultSolverIterations"] = Physics.defaultSolverIterations,
-                ["bounceThreshold"] = Physics.bounceThreshold
+                ["gravity-x"] = g.x,
+                ["gravity-y"] = g.y,
+                ["gravity-z"] = g.z,
+                ["default-solver-iterations"] = Physics.defaultSolverIterations,
+                ["bounce-threshold"] = Physics.bounceThreshold
             };
         }
     }
@@ -81,19 +74,19 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
     /// <summary>Physics settings to change. Null/omitted fields are left unchanged.</summary>
     class PhysicsSettingsInput : IStructuredCommandInput
     {
-        [CliArg("gravityX", "Gravity X component.")]
+        [CliArg("gravity-x", "Gravity X component.")]
         public float? GravityX { get; set; }
 
-        [CliArg("gravityY", "Gravity Y component (e.g. -9.81).")]
+        [CliArg("gravity-y", "Gravity Y component (e.g. -9.81).")]
         public float? GravityY { get; set; }
 
-        [CliArg("gravityZ", "Gravity Z component.")]
+        [CliArg("gravity-z", "Gravity Z component.")]
         public float? GravityZ { get; set; }
 
-        [CliArg("defaultSolverIterations", "Default solver iteration count.")]
+        [CliArg("default-solver-iterations", "Default solver iteration count.")]
         public int? DefaultSolverIterations { get; set; }
 
-        [CliArg("bounceThreshold", "Bounce threshold velocity.")]
+        [CliArg("bounce-threshold", "Bounce threshold velocity.")]
         public float? BounceThreshold { get; set; }
     }
 }

@@ -1,27 +1,33 @@
-# Samples
+---
+uid: samples
+---
 
-The pipeline samples ship in a separate package, `com.unity.pipeline.samples`, so that
-`com.unity.pipeline` contains only the code that runs in your project.
+# Import the Pipeline samples
 
-## Getting the samples
+Add the Unity Pipeline samples package, and import a sample into your project.
 
-Add `com.unity.pipeline.samples` through the Package Manager (**Add package by name**). It
-depends on `com.unity.pipeline`, so the pipeline package resolves automatically if you do not
-already have it.
+The Pipeline samples ship in a separate package, `com.unity.pipeline.samples`, so that `com.unity.pipeline` contains only the code that runs in your project. Import the Pipeline samples to view the **Method Reload Examples** sample, which contains two scenes that demonstrate [`[MethodReload]`](method-reload.md) method editing: `MethodReload_InPlace` and `MethodReload_Minics`.
 
-Adding the package does not copy anything into your project. Select it in the Package Manager,
-open the **Samples** tab, and import the sample you want — it is copied into
-`Assets/Samples/` and is yours to edit.
+## Add the Pipeline samples package
 
-## What is available
+To add the Pipeline samples package:
 
-| Sample | What it shows |
-|--------|---------------|
-| Method Reload Examples | Two scenes for [`[MethodReload]`](method-reload.md) method editing. `MethodReload_InPlace` is a minimal component reloaded in place. `MethodReload_Minics` is a self-playing Pong game reloaded through the minics interpreter, which works even in il2cpp players in exchange for supporting only a subset of C#. |
+1. Navigate to Unity’s main menu and select **Window** > **Package Management** > **Package Manager**.
+1. Select **+** > **Install package by name**, enter `com.unity.pipeline.samples`, and select **Install**. For more information, refer to [Install a package by name](https://docs.unity3d.com/Manual/upm-ui-quick.html).
 
-## Why a separate package
+The `com.unity.pipeline.samples` depends on `com.unity.pipeline`, so the Package Manager installs `com.unity.pipeline` if your project doesn't already have it.
 
-Samples carry scenes, assets and sometimes heavy render-pipeline dependencies that most
-projects using the pipeline API do not want. Keeping them in their own package means the
-pipeline package stays small, and a sample's dependencies are pulled in only by the people
-who ask for that sample.
+## Import Pipeline samples
+
+When you add the package, the sample isn't added to your project. To import a sample:
+
+1. Select **Unity Pipeline Samples** from the **Package Manager** > **All Packages** window.
+1. Select the **Samples** tab, and select **Import** to import your chosen sample.
+
+Unity copies the sample into your project's `Assets/Samples` folder, where you can open and edit its scenes.
+
+## Additional resources
+
+- [Reloading code](method-reload.md)
+- [Runtime connection & setup](runtime-setup.md)
+- [Install a package by name](https://docs.unity3d.com/Manual/upm-ui-quick.html)

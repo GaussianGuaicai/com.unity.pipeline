@@ -24,7 +24,9 @@ namespace Unity.Pipeline.Commands
         /// <inheritdoc/>
         public CommandExecution Execute(CommandRequest request)
         {
-            var command = Bind(request, out var parameters);
+            var command = Bind(request, out var parameters, out var listedGroup);
+            if (listedGroup != null)
+                return List(listedGroup, request);
             Refuse(command);
 
             var converted = Convert(command, parameters);
@@ -36,11 +38,16 @@ namespace Unity.Pipeline.Commands
         /// structured request's JSON object as it is. Takes the executor's own options out first:
         /// the queue reads them when it writes what the command returns.
         /// </summary>
-        CommandInfo Bind(CommandRequest request, out JObject parameters)
+        /// <param name="listedGroup">
+        /// The group a command line named with nothing after it, to list in place of a command;
+        /// null otherwise. The command and its parameters are then null.
+        /// </param>
+        CommandInfo Bind(CommandRequest request, out JObject parameters, out string listedGroup)
         {
             if (request == null)
                 throw new ArgumentNullException(nameof(request));
 
+            listedGroup = null;
             var arguments = CommandRequest.ReadOptions(request.Arguments, out _, out _);
             var index = m_Registry.Index;
             if (request.ParametersJson != null)
@@ -52,6 +59,10 @@ namespace Unity.Pipeline.Commands
                 if (!index.TryFindCommand(request.Command, out var named))
                     throw BasePipelineServer.CommandNotFound(new BasePipelineServer.RawCommandMiss(request.Command, index.Commands, index.CommandsNamed(request.Command)));
                 parameters = ParseParameters(request.ParametersJson);
+                DropCliToken(named, parameters);
+                var unknown = CommandLineBinder.FindUnknownParameters(named, parameters);
+                if (unknown.Count > 0)
+                    throw new CommandArgumentsException(named, unknown, BasePipelineServer.DescribeArgProblems(named, unknown, structured: true));
                 return named;
             }
 
@@ -60,10 +71,16 @@ namespace Unity.Pipeline.Commands
 
             var resolution = BasePipelineServer.ResolveRawCommand(tokens, index);
             if (resolution.ListedGroup != null)
-                throw new ArgumentException(
-                    $"'{resolution.ListedGroup}' is a group, not a command. Name a command in it, as '{resolution.ListedGroup} <name>'.");
+            {
+                listedGroup = resolution.ListedGroup;
+                parameters = null;
+                return null;
+            }
 
             var command = resolution.Command;
+            // tokens[0] is request.Command, so the arguments that named the command are the rest of
+            // the tokens before its first argument.
+            request.NamingArguments = resolution.ArgumentsStart - 1;
             var rest = tokens.GetRange(resolution.ArgumentsStart, tokens.Count - resolution.ArgumentsStart);
             if (!CommandLineBinder.TryBind(command, rest, out parameters, out var problems))
                 throw new CommandArgumentsException(command, problems, BasePipelineServer.DescribeArgProblems(command, problems));
@@ -76,6 +93,52 @@ namespace Unity.Pipeline.Commands
                 throw new ParameterValidationException(command.FullName, missingRequired);
 
             return command;
+        }
+
+        /// <summary>
+        /// The key the <c>unity</c> CLI adds to some commands' parameters, holding the eval token: its
+        /// MCP tools (<c>script eval</c>, <c>test run</c>, <c>script recompile</c>), <c>unity ci</c>'s
+        /// recompile and a live build. No command declares it and authentication goes through the
+        /// Authorization header, so it was always ignored; since unknown keys are refused, it is
+        /// removed here instead: the CLI keeps sending it, and refusing it would fail those calls.
+        /// </summary>
+        internal const string CliTokenKey = "token";
+
+        /// <summary>Removes <see cref="CliTokenKey"/>, unless the command declares a parameter of that name.</summary>
+        static void DropCliToken(CommandInfo command, JObject parameters)
+        {
+            if (parameters == null || !parameters.ContainsKey(CliTokenKey))
+                return;
+            foreach (var parameter in command.Parameters)
+                if (string.Equals(parameter.Name, CliTokenKey, StringComparison.Ordinal))
+                    return;
+            parameters.Remove(CliTokenKey);
+        }
+
+        /// <summary>
+        /// Answers a request naming <paramref name="group"/> with the group's subgroups and
+        /// commands, written to its Out as what a command returns is: at once, without queueing,
+        /// refusing or reporting, since nothing runs.
+        /// </summary>
+        CommandExecution List(string group, CommandRequest request)
+        {
+            var output = new ResultWriter(request);
+            // Outside JSON, the group's commands as `list_commands --group` lays them out.
+            if (output.Format != OutputFormat.Json)
+            {
+                var catalog = BasePipelineServer.BuildCommandCatalog(name => name == "group" ? group : null, null);
+                if (output.Format == OutputFormat.Tsv)
+                {
+                    foreach (var record in CommandListing.Entries(catalog, CommandListing.Kind.Commands))
+                        output.WriteRecord(record);
+                }
+                else
+                    request.Out.Write(CommandListing.Human(catalog, CommandListing.Kind.Commands, request.OutIsTerminal));
+            }
+            else
+                output.Write(BasePipelineServer.BuildGroupListing(group, m_Registry.Index));
+            output.Complete();
+            return CommandExecution.ForListing(group);
         }
 
         /// <summary>

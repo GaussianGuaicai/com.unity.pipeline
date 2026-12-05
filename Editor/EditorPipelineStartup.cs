@@ -1,11 +1,16 @@
+using System;
 using UnityEditor;
 using UnityEngine;
 using Unity.Pipeline.Models;
 using Unity.Pipeline.Commands;
+using Unity.Pipeline.Security;
 using Unity.Pipeline.Telemetry;
 using Unity.Pipeline.Threading;
 #if UNITY_6000_5_OR_NEWER
 using Unity.Scripting.LifecycleManagement;
+#endif
+#if UNITY_6000_3_OR_NEWER
+using UnityEditor.Toolbars;
 #endif
 
 namespace Unity.Pipeline.Editor
@@ -17,7 +22,7 @@ namespace Unity.Pipeline.Editor
     /// Static owner of the live editor server: a static owner survives domain reloads cleanly
     /// (re-created by [InitializeOnLoad]), whereas a ScriptableObject's lifetime does not track the
     /// server across editor events. <see cref="EditorPipelineConfig"/> holds the optional authored
-    /// settings (ProjectSettings/, never an asset), read here at start.
+    /// settings (UserSettings/, never an asset), read here at start.
     /// </summary>
     [InitializeOnLoad]
 #if UNITY_6000_5_OR_NEWER
@@ -25,7 +30,39 @@ namespace Unity.Pipeline.Editor
 #endif
     static class PipelineServerStartup
     {
+        /// <summary>
+        /// Places Window > Pipeline at the end of the tools group (General 3000 ... XR 3024). Staying
+        /// within 10 of XR keeps it out of a section of its own. A submenu takes its lowest child's
+        /// priority, so every Pipeline item must stay at or above this.
+        /// </summary>
+        internal const int MenuPriority = 3030;
+
+        /// <summary>Priority of the test-only Window > Pipeline > Tests items, separated from the server items.</summary>
+        internal const int TestsMenuPriority = MenuPriority + 100;
+
         private static EditorPipelineServer m_Server;
+
+        /// <summary>
+        /// The Pipeline protocol transport beside the HTTP server, over the same executor and token
+        /// (null when stopped).
+        /// </summary>
+        private static PipelineProtocolTransport s_ProtocolTransport;
+
+        /// <summary>
+        /// SessionState: the port the live server last auto-assigned, which the next start tries first
+        /// so a script reload doesn't move it.
+        /// </summary>
+        private const string LastAutoAssignedPortKey = "Unity.Pipeline.LastAutoAssignedPort";
+
+        /// <summary>SessionState: the <see cref="CodeLoadCount"/> of the last script load.</summary>
+        private const string CodeLoadCountKey = "Unity.Pipeline.CodeLoadCount";
+
+        /// <summary>
+        /// How many times scripts have loaded in this Editor session: 1 for the first load, plus
+        /// one per script reload since; resets when the Editor restarts. Written once per script
+        /// load on the main thread, so it is safe to read from any thread.
+        /// </summary>
+        public static int CodeLoadCount { get; private set; }
 
         /// <summary>
         /// The live editor pipeline server instance (null when stopped). Exposed so the test guard
@@ -36,6 +73,9 @@ namespace Unity.Pipeline.Editor
 
         static PipelineServerStartup()
         {
+            CodeLoadCount = SessionState.GetInt(CodeLoadCountKey, 0) + 1;
+            SessionState.SetInt(CodeLoadCountKey, CodeLoadCount);
+
             // Seed the compile service's define snapshot while we're guaranteed on the main
             // thread — a background compile fired before any main-thread parse would otherwise
             // run with an empty define set (wrong #if branches). Before the worker-process
@@ -59,7 +99,7 @@ namespace Unity.Pipeline.Editor
             // wrongly restore; on an ordinary fresh Editor load it is false, so this call doubles as
             // crash recovery — an Editor that died mid-Play with the override recorded restores the
             // project's own value here instead of leaving it stuck on.
-            ReconcileRunInBackground(EditorApplication.isPlayingOrWillChangePlaymode);
+            ReconcileRunInBackgroundOnLoad(EditorApplication.isPlayingOrWillChangePlaymode);
 
             var cfg = EditorPipelineConfig.Load();
             bool autoStart;
@@ -109,27 +149,80 @@ namespace Unity.Pipeline.Editor
             StartServer();
         }
 
-        [MenuItem("Window/Pipeline/Start Server")]
+        private static bool IsServerRunning => m_Server != null && m_Server.IsRunning;
+
+        [MenuItem("Window/Pipeline/Start Server", priority = MenuPriority)]
         private static void MenuStartServer()
         {
             StartServer();
-            if (m_Server != null && m_Server.IsRunning)
+            if (IsServerRunning)
                 Debug.Log($"Pipeline Server started on port {m_Server.Port}");
             else
                 Debug.LogWarning("Pipeline Server failed to start");
         }
 
-        [MenuItem("Window/Pipeline/Start Server", true)]
-        private static bool MenuStartServerValidate() => m_Server == null || !m_Server.IsRunning;
+        [MenuItem("Window/Pipeline/Start Server", true, MenuPriority)]
+        private static bool MenuStartServerValidate() => !IsServerRunning;
 
-        [MenuItem("Window/Pipeline/Stop Server")]
+        [MenuItem("Window/Pipeline/Stop Server", priority = MenuPriority + 1)]
         private static void MenuStopServer()
         {
             StopServer();
         }
 
-        [MenuItem("Window/Pipeline/Stop Server", true)]
-        private static bool MenuStopServerValidate() => m_Server != null && m_Server.IsRunning;
+        [MenuItem("Window/Pipeline/Stop Server", true, MenuPriority + 1)]
+        private static bool MenuStopServerValidate() => IsServerRunning;
+
+#if UNITY_6000_3_OR_NEWER
+        /// <summary>Main toolbar id of the server toggle, as users find it in the toolbar's element picker.</summary>
+        internal const string ToolbarTogglePath = "Pipeline/Server";
+
+        /// <summary>
+        /// Main toolbar toggle mirroring Start Server / Stop Server: on while the server runs. Rebuilt by
+        /// <see cref="RefreshToolbarToggle"/> whenever the server starts or stops, from any entry point.
+        /// </summary>
+        [MainToolbarElement(ToolbarTogglePath, defaultDockPosition = MainToolbarDockPosition.Right)]
+        private static MainToolbarElement CreateToolbarToggle()
+        {
+            var running = IsServerRunning;
+            var tooltip = running
+                ? $"Pipeline Server running on port {m_Server.Port}. Click to stop it."
+                : "Pipeline Server stopped. Click to start it.";
+            // The green and red dots of the built-in GameObject icon picker, present in every supported Editor.
+            var icon = (Texture2D)EditorGUIUtility.IconContent(running ? "sv_icon_dot3_pix16_gizmo" : "sv_icon_dot6_pix16_gizmo").image;
+            return new MainToolbarToggle(new MainToolbarContent("Pipeline Server", icon, tooltip), running, on =>
+            {
+                if (on)
+                    MenuStartServer();
+                else
+                    MenuStopServer();
+            });
+        }
+#endif
+
+        /// <summary>
+        /// Rebuild the main toolbar toggle after the server's state changed. Deferred, so a stop during
+        /// a domain reload or editor quit never touches the toolbar UI; the toggle is rebuilt anyway
+        /// when the reload's static constructor restarts the server.
+        /// </summary>
+        private static void RefreshToolbarToggle()
+        {
+#if UNITY_6000_3_OR_NEWER
+            EditorApplication.delayCall += () => MainToolbar.Refresh(ToolbarTogglePath);
+#endif
+        }
+
+        [MenuItem("Window/Pipeline/Editor Settings...", priority = MenuPriority + 20)]
+        private static void MenuOpenEditorSettings()
+        {
+            SettingsService.OpenProjectSettings(EditorPipelineSettingsProvider.SettingsPath);
+        }
+
+        [MenuItem("Window/Pipeline/Runtime Settings...", priority = MenuPriority + 21)]
+        private static void MenuOpenRuntimeSettings()
+        {
+            SettingsService.OpenProjectSettings(RuntimePipelineSettingsProvider.SettingsPath);
+        }
 
 
         /// <summary>
@@ -154,8 +247,8 @@ namespace Unity.Pipeline.Editor
 
         /// <summary>
         /// Push every setting that takes effect without a restart — the watchdog, request logging
-        /// and the eval-telemetry statics — onto the live server. Port and AutoStart are absent on
-        /// purpose: they only apply at the next start.
+        /// and the eval-telemetry statics — onto the live server. HttpEnabled, Port and AutoStart are
+        /// absent on purpose: they only apply at the next start.
         ///
         /// Both surfaces that can change these values go through here: the settings page's
         /// interactive edits, and its reload when the file changed underneath it (a hand edit, a
@@ -193,8 +286,13 @@ namespace Unity.Pipeline.Editor
                     // Only the settings that cannot change without a restart. Everything that applies
                     // live comes from ApplyLiveSettings below, so the fallbacks for those fields exist
                     // in exactly one place.
+                    // A virtual project clone would bind the main Editor's port; it serves only the
+                    // Pipeline protocol transport.
+                    HttpEnabled = !EditorProcessInfo.IsVirtualProjectClone()
+                        && (cfg?.HttpEnabled ?? EditorPipelineConfig.DefaultHttpEnabled),
                     AllowSandboxedBrowserClients = cfg?.AllowBrowserClients ?? EditorPipelineConfig.DefaultAllowBrowserClients,
-                    MaxRequestBodyBytes = 32L * 1024 * 1024
+                    MaxRequestBodyBytes = 32L * 1024 * 1024,
+                    PreferredPort = SessionState.GetInt(LastAutoAssignedPortKey, 0)
                 };
 
                 // Self-healing watchdog: if the listener dies without a Stop() (an unexpected fault
@@ -209,6 +307,9 @@ namespace Unity.Pipeline.Editor
                 PipelineTransactionLog.RotateForNewSession();
 
                 m_Server.Start(cfg?.Port ?? EditorPipelineConfig.DefaultPort); // 0 auto-assigns from the 7800-7849 range.
+                if (m_Server.PortAutoAssigned)
+                    SessionState.SetInt(LastAutoAssignedPortKey, m_Server.Port);
+                StartProtocolTransport();
 
                 // Restore whatever auto-tick state the user last set this session (survives the
                 // domain reload that just wiped AutoTickCommand's statics). Only a session with no
@@ -229,6 +330,8 @@ namespace Unity.Pipeline.Editor
                 if (cfg != null)
                     UnityEngine.Object.DestroyImmediate(cfg);
             }
+
+            RefreshToolbarToggle();
         }
 
         /// <summary>
@@ -236,6 +339,8 @@ namespace Unity.Pipeline.Editor
         /// </summary>
         public static void StopServer()
         {
+            StopProtocolTransport();
+
             if (m_Server != null)
             {
                 try
@@ -251,6 +356,48 @@ namespace Unity.Pipeline.Editor
                     m_Server = null;
                 }
             }
+
+            RefreshToolbarToggle();
+        }
+
+        /// <summary>
+        /// Starts the Pipeline protocol transport on a free loopback port, beside the HTTP server
+        /// that just started. A failure leaves the HTTP server running.
+        /// </summary>
+        private static void StartProtocolTransport()
+        {
+            // One left from a server this one replaced runs that server's executor.
+            StopProtocolTransport();
+
+            try
+            {
+                var transport = new PipelineProtocolTransport(m_Server.Executor, SecurityTokenManager.GetOrCreateToken);
+                transport.Start();
+                s_ProtocolTransport = transport;
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning($"Pipeline: Failed to start the Pipeline protocol transport: {ex.Message}");
+            }
+        }
+
+        private static void StopProtocolTransport()
+        {
+            if (s_ProtocolTransport == null)
+                return;
+
+            try
+            {
+                s_ProtocolTransport.Stop();
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning($"Pipeline: Error stopping the Pipeline protocol transport: {ex.Message}");
+            }
+            finally
+            {
+                s_ProtocolTransport = null;
+            }
         }
 
         /// <summary>
@@ -262,9 +409,21 @@ namespace Unity.Pipeline.Editor
             // ExitingEditMode fires when entering Play mode (before any domain reload that causes);
             // EnteredEditMode fires when a Play session ends.
             if (state == PlayModeStateChange.ExitingEditMode)
+            {
+                // Play mode entry went ahead, so the check for a refused entry has nothing left to do. Left
+                // pending, it can run while Play mode exits and restore a value Unity then loses.
+                EditorApplication.delayCall -= EndClientPlaySessionIfPlayModeRefused;
                 ReconcileRunInBackground(playing: true);
+            }
+            else if (state == PlayModeStateChange.EnteredPlayMode)
+                ApplyClientRunInBackgroundOnPlayEntry();
             else if (state == PlayModeStateChange.EnteredEditMode)
+            {
+                // The Play session a client started is over, however it ended (AUTHAPI-114).
+                EndClientPlaySession();
+                RestoreCloneRunInBackground();
                 ReconcileRunInBackground(playing: false);
+            }
 
             // Server continues running through play mode changes
             // Status endpoint will reflect current play mode via EditorApplication.isPlaying
@@ -290,14 +449,245 @@ namespace Unity.Pipeline.Editor
                 CommandRegistry.PlayModeSessionEnded();
         }
 
-        /// <summary>SessionState flag: a build put the project's Run In Background value back and has
-        /// not yet re-applied the override (see <see cref="BuildProcessors.PipelineRuntimeBuildProcessor"/>).</summary>
-        internal const string RunInBackgroundRestoredForBuildKey = "Unity.Pipeline.RunInBackground.RestoredForBuild";
+        /// <summary>SessionState flag: a build or a save put the project's Run In Background value back
+        /// and the override has not been re-applied yet (see <see cref="RestoreProjectRunInBackground"/>).</summary>
+        internal const string RunInBackgroundTemporarilyRestoredKey = "Unity.Pipeline.RunInBackground.TemporarilyRestored";
+
+        /// <summary>SessionState flag: a client entered Play mode (<c>editor.playmode start</c>,
+        /// <c>editor.playmode start_scenario</c>), so Run In Background is forced on until that Play
+        /// session ends (AUTHAPI-114). Survives the domain reload into Play mode; cleared on returning to
+        /// Edit mode, when the user changes Run In Background themselves, or by
+        /// <c>editor.playmode set_run_in_background</c>.</summary>
+        internal const string ClientPlaySessionRunInBackgroundKey = "Unity.Pipeline.RunInBackground.ClientPlaySession";
+
+        internal static bool IsClientPlaySessionRunInBackground => SessionState.GetBool(ClientPlaySessionRunInBackgroundKey, false);
+
+        /// <summary>SessionState flag: <c>editor.playmode start_scenario</c> started a client Play session
+        /// and its scenario is still launching players, so this Editor isn't in Play mode yet. A domain
+        /// reload in that window must keep the session; the scenario watcher clears this flag once Play
+        /// mode is on its way or the scenario stops.</summary>
+        internal const string ScenarioLaunchPendingKey = "Unity.Pipeline.RunInBackground.ScenarioLaunchPending";
+
+        internal static bool IsScenarioLaunchPending => SessionState.GetBool(ScenarioLaunchPendingKey, false);
+
+        /// <summary>
+        /// The reconcile run on every Editor load and domain reload. Outside Play mode, and with no
+        /// scenario still launching, a client's Play session flag is stale (the session ended without
+        /// the exit event reaching us, e.g. the Editor crashed): drop it before reconciling. While a
+        /// scenario launches, treat the session as playing so the reload doesn't restore the project's
+        /// value just before the scenario enters Play mode.
+        /// </summary>
+        internal static void ReconcileRunInBackgroundOnLoad(bool playingOrWillChange)
+        {
+            var playing = playingOrWillChange || (IsScenarioLaunchPending && IsClientPlaySessionRunInBackground);
+            if (!playing)
+                EndClientPlaySession();
+            ReconcileRunInBackground(playing);
+        }
+
+        /// <summary>
+        /// Force Run In Background on for the Play session a client is about to start, so the player
+        /// loop keeps running while the Editor is unfocused: Unity pauses the player of an unfocused
+        /// Editor whose Run In Background is off, and nothing else restarts it. Uses the same recorded
+        /// override as <c>editor.playmode set_run_in_background</c>, so the project's value comes back
+        /// when Play mode ends and never reaches a build or <c>ProjectSettings.asset</c>.
+        /// Call on the main thread before entering Play mode.
+        /// </summary>
+        /// <returns>Whether this turned Run In Background on; false when it was already on.</returns>
+        internal static bool BeginClientPlaySessionRunInBackground()
+        {
+            SetClientRunInBackgroundRequested(true);
+            if (Application.runInBackground)
+                return false;
+
+            SessionState.SetBool(ClientPlaySessionRunInBackgroundKey, true);
+            ReconcileRunInBackground(playing: true);
+            return Application.runInBackground;
+        }
+
+        /// <summary>
+        /// Undo <see cref="BeginClientPlaySessionRunInBackground"/> when Unity refused to enter Play
+        /// mode, so no exit event will. Does nothing once Play mode is on its way.
+        /// </summary>
+        internal static void EndClientPlaySessionIfPlayModeRefused()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode || !IsClientRunInBackgroundRequested)
+                return;
+
+            var heldOverride = IsClientPlaySessionRunInBackground;
+            EndClientPlaySession();
+            if (heldOverride)
+                ReconcileRunInBackground(playing: false);
+        }
+
+        /// <summary>SessionState flag: a client starting this Play session asked for Run In Background
+        /// (AUTHAPI-114), whether or not the project's value was already on. While it is set, the main
+        /// project's <see cref="ClientSessionMarkerPath"/> exists so its Multiplayer Play Mode clones
+        /// apply it too.</summary>
+        internal const string ClientRunInBackgroundRequestedKey = "Unity.Pipeline.RunInBackground.ClientRequested";
+
+        internal static bool IsClientRunInBackgroundRequested => SessionState.GetBool(ClientRunInBackgroundRequestedKey, false);
+
+        /// <summary>SessionState int in a clone: its own Run In Background value before it applied the main
+        /// Editor's client session, put back when the clone returns to Edit mode. -1 when unset.</summary>
+        internal const string CloneOriginalRunInBackgroundKey = "Unity.Pipeline.RunInBackground.CloneOriginal";
+
+        internal const string ClientSessionMarkerFileName = "client-run-in-background";
+
+        /// <summary>Whether this Editor is a Multiplayer Play Mode clone. A probe so tests can play one.</summary>
+        internal static Func<bool> s_IsVirtualProjectCloneProbe = EditorProcessInfo.IsVirtualProjectClone;
+
+        /// <summary>
+        /// The main project's marker for a client Play session that asked for Run In Background. Clones
+        /// share the main project's settings root (<see cref="EditorPipelineConfig.GetSettingsProjectRoot"/>),
+        /// so the main Editor and every clone resolve the same file.
+        /// </summary>
+        internal static string ClientSessionMarkerPath
+        {
+            get
+            {
+                var projectRoot = System.IO.Path.GetDirectoryName(Application.dataPath);
+                var settingsRoot = EditorPipelineConfig.GetSettingsProjectRoot(projectRoot, s_IsVirtualProjectCloneProbe());
+                return System.IO.Path.Combine(settingsRoot, "Library", "Pipeline", ClientSessionMarkerFileName);
+            }
+        }
+
+        static void SetClientRunInBackgroundRequested(bool requested)
+        {
+            if (requested)
+                SessionState.SetBool(ClientRunInBackgroundRequestedKey, true);
+            else
+                SessionState.EraseBool(ClientRunInBackgroundRequestedKey);
+
+            // Only the main Editor owns the marker; a clone ending its own session must not end the main's.
+            if (s_IsVirtualProjectCloneProbe())
+                return;
+
+            try
+            {
+                var path = ClientSessionMarkerPath;
+                if (requested)
+                {
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                    System.IO.File.WriteAllText(path, string.Empty);
+                }
+                else if (System.IO.File.Exists(path))
+                {
+                    System.IO.File.Delete(path);
+                }
+            }
+            catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException)
+            {
+                Debug.LogWarning($"Pipeline: could not update {ClientSessionMarkerFileName} for Multiplayer Play Mode clones: {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// End a client's Play session: drop its flags and the clones' marker. Doesn't touch Run In
+        /// Background itself; the callers reconcile when they need to.
+        /// </summary>
+        internal static void EndClientPlaySession()
+        {
+            SessionState.EraseBool(ClientPlaySessionRunInBackgroundKey);
+            SessionState.EraseBool(ScenarioLaunchPendingKey);
+            SetClientRunInBackgroundRequested(false);
+        }
+
+        /// <summary>
+        /// On Play mode entry, re-apply Run In Background through its setter. Unity pauses the player when
+        /// the Editor loses focus, and only the setter un-pauses it, and only when the value changes: an
+        /// Editor that enters Play mode without ever having focus (a clone) stays paused even with the
+        /// value already on. Applies in the main Editor for its own client session, and in a clone when
+        /// the main Editor's marker says a client asked for it; a clone remembers its own value first.
+        /// </summary>
+        internal static void ApplyClientRunInBackgroundOnPlayEntry()
+        {
+            if (s_IsVirtualProjectCloneProbe())
+            {
+                if (!System.IO.File.Exists(ClientSessionMarkerPath))
+                    return;
+                if (SessionState.GetInt(CloneOriginalRunInBackgroundKey, -1) < 0)
+                    SessionState.SetInt(CloneOriginalRunInBackgroundKey, Application.runInBackground ? 1 : 0);
+            }
+            else if (!IsClientRunInBackgroundRequested || !Application.runInBackground)
+            {
+                return;
+            }
+
+            Application.runInBackground = false;
+            Application.runInBackground = true;
+        }
+
+        /// <summary>
+        /// In a clone, put back the value <see cref="ApplyClientRunInBackgroundOnPlayEntry"/> replaced.
+        /// The clone's change was in memory only: Multiplayer Play Mode blocks saves in a clone.
+        /// </summary>
+        internal static void RestoreCloneRunInBackground()
+        {
+            var original = SessionState.GetInt(CloneOriginalRunInBackgroundKey, -1);
+            if (original < 0)
+                return;
+
+            SessionState.EraseInt(CloneOriginalRunInBackgroundKey);
+            Application.runInBackground = original == 1;
+        }
+
+        /// <summary>
+        /// Put the project's own Run In Background value back while the override is active, WITHOUT
+        /// clearing the override record, so nothing here looks like the override ending, and remember
+        /// that it was done (<see cref="RunInBackgroundTemporarilyRestoredKey"/>) so the next
+        /// <see cref="ReconcileRunInBackground(bool)"/> re-applies the override instead of reading the
+        /// restored value as the user's. Used before a build reads Player Settings
+        /// (<see cref="BuildProcessors.PipelineRuntimeBuildProcessor"/>), before ProjectSettings.asset
+        /// is written (<see cref="RunInBackgroundSaveGuard"/>, AUTHAPI-119) and when the Editor quits,
+        /// so the override never reaches a build or a version-controlled file.
+        ///
+        /// If the live value is already off while the override is active and nothing restored it,
+        /// the user turned it off themselves: the user wins (their value becomes the project's, the
+        /// override ends) and nothing is restored.
+        /// </summary>
+        /// <returns>Whether the value was restored, i.e. whether the override needs re-applying.</returns>
+        internal static bool RestoreProjectRunInBackground()
+        {
+            // A clone reads the main Editor's override record but doesn't own it (see ReconcileRunInBackground).
+            if (s_IsVirtualProjectCloneProbe())
+                return false;
+
+            // Already restored by an earlier build or save, with the override still to re-apply.
+            if (SessionState.GetBool(RunInBackgroundTemporarilyRestoredKey, false))
+                return false;
+
+            var cfg = EditorPipelineConfig.Load();
+            if (cfg == null)
+                return false;
+
+            try
+            {
+                if (!cfg.RunInBackgroundOverridden)
+                    return false;
+
+                if (!Application.runInBackground)
+                {
+                    // The override keeps the live value true, so false means the user changed it.
+                    AdoptUserRunInBackground(cfg);
+                    cfg.Save();
+                    return false;
+                }
+
+                Application.runInBackground = cfg.RunInBackgroundOriginal;
+                SessionState.SetBool(RunInBackgroundTemporarilyRestoredKey, true);
+                return true;
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(cfg);
+            }
+        }
 
         /// <summary>
         /// Reconciles <see cref="Application.runInBackground"/> against the recorded override state
-        /// (CLI-1432): a standing override from <c>editor.playmode set_run_in_background</c> (persists across
-        /// Editor restarts until reverted), OR the "Ensure editor runs in background in PlayMode"
+        /// (CLI-1432): a standing override from <c>editor.playmode set_run_in_background</c> (lasts until reverted
+        /// or until the Editor quits), OR the "Ensure editor runs in background in PlayMode"
         /// project setting (<see cref="EditorPipelineConfig.RunInBackgroundInPlayMode"/>), which only
         /// applies while <paramref name="playing"/> is true.
         ///
@@ -347,19 +737,30 @@ namespace Unity.Pipeline.Editor
         /// </returns>
         internal static bool ReconcileRunInBackground(EditorPipelineConfig cfg, bool playing, out string status)
         {
+            // A Multiplayer Play Mode clone uses the main project's settings file, so the override record
+            // in it is the main Editor's. The clone's own value differs from it, and reconciling here would
+            // read that as the user's change and end the main Editor's override.
+            if (s_IsVirtualProjectCloneProbe())
+            {
+                status = $"Run In Background is {(Application.runInBackground ? "on" : "off")} in this Multiplayer Play Mode clone; the main Editor owns the override";
+                return false;
+            }
+
             // While our override is active the live value is always true, so a live false is a change
-            // made underneath us. Two causes: a build put the project's value back and never got its
-            // post-process (failed/cancelled build; the session flag says so), or the user turned it
-            // off themselves, in which case the user wins and nothing is re-applied in this pass.
-            // The flag is SessionState, so it dies with the Editor: after a restart a leftover false
-            // is indistinguishable from the user's choice and is treated as theirs.
-            bool restoredForBuild = SessionState.GetBool(RunInBackgroundRestoredForBuildKey, false);
-            if (restoredForBuild)
-                SessionState.SetBool(RunInBackgroundRestoredForBuildKey, false);
+            // made underneath us. Two causes: a build or a save put the project's value back (the
+            // session flag says so; a build may also never get its post-process if it failed or was
+            // cancelled), or the user turned it off themselves, in which case the user wins and
+            // nothing is re-applied in this pass. The flag is SessionState, so it dies with the
+            // Editor: after a restart a leftover false is indistinguishable from the user's choice and
+            // is treated as theirs. Quitting puts the project's value back, so an override never
+            // outlives its Editor session unless the project's own value is already on.
+            bool temporarilyRestored = SessionState.GetBool(RunInBackgroundTemporarilyRestoredKey, false);
+            if (temporarilyRestored)
+                SessionState.SetBool(RunInBackgroundTemporarilyRestoredKey, false);
 
             if (cfg.RunInBackgroundOverridden && !Application.runInBackground)
             {
-                if (!restoredForBuild)
+                if (!temporarilyRestored)
                 {
                     AdoptUserRunInBackground(cfg);
                     status = "Run In Background is off: it was turned off while the override was active, " +
@@ -368,11 +769,12 @@ namespace Unity.Pipeline.Editor
                     return true;
                 }
 
-                // The build's doing, not the user's: re-apply, then reconcile as usual.
+                // A build's or a save's doing, not the user's: re-apply, then reconcile as usual.
                 Application.runInBackground = true;
             }
 
-            bool desired = cfg.RunInBackgroundCommandOverride || (cfg.RunInBackgroundInPlayMode && playing);
+            bool desired = cfg.RunInBackgroundCommandOverride ||
+                (playing && (cfg.RunInBackgroundInPlayMode || IsClientPlaySessionRunInBackground));
             bool changed = false;
 
             if (desired && !cfg.RunInBackgroundOverridden)
@@ -402,6 +804,7 @@ namespace Unity.Pipeline.Editor
         {
             cfg.SetRunInBackgroundOverrideRecord(overridden: false, original: Application.runInBackground);
             cfg.SetRunInBackgroundCommandOverride(false);
+            EndClientPlaySession();
         }
 
         /// <summary>
@@ -433,6 +836,10 @@ namespace Unity.Pipeline.Editor
         private static void OnEditorQuitting()
         {
             StopServer(); // Stop() shuts down the server's own dispatcher.
+
+            // Unity saves Player Settings on the way out: make sure it writes the project's own Run
+            // In Background value, not the override (AUTHAPI-119). Nothing re-applies it.
+            RestoreProjectRunInBackground();
         }
 
         private static bool OnEditorWantsToQuit()
@@ -447,9 +854,10 @@ namespace Unity.Pipeline.Editor
         /// </summary>
         private static void OnBeforeAssemblyReload()
         {
-            // Server will be automatically recreated after reload due to [InitializeOnLoad]
-            // Instance descriptor file will be cleaned up and recreated
-
+            // Must stop before the new code loads: [InitializeOnLoad] starts the next server then.
+            // CoreCLR, unlike a Mono domain unload, closes nothing of the old code, and its listener
+            // would keep the port and accept requests no main-thread pump will ever serve.
+            StopServer();
         }
 
         /// <summary>
