@@ -113,6 +113,16 @@ namespace Unity.Pipeline.Models
         [JsonConverter(typeof(LenientAnalyticDataConverter))]
         public string ClientName { get; set; }
 
+        /// <summary>What invoked the client, such as <c>plugin</c> or <c>other</c>.</summary>
+        [JsonProperty("caller")]
+        [JsonConverter(typeof(LenientAnalyticDataConverter))]
+        public string Caller { get; set; }
+
+        /// <summary>The agent skill driving the client, such as <c>unity-editor</c>.</summary>
+        [JsonProperty("skill")]
+        [JsonConverter(typeof(LenientAnalyticDataConverter))]
+        public string Skill { get; set; }
+
         /// <summary>
         /// Create a new command execution request.
         /// </summary>

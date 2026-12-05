@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -30,13 +31,13 @@ namespace Unity.Pipeline.Editor.Commands.Batch
     /// <c>run_script</c> (code as files on disk), not here.</para>
     ///
     /// <para>Dispatch reuse: each sub-operation runs through
-    /// <see cref="CommandContext.DispatchOnMainThread"/>, the exact parameter
+    /// <see cref="CommandExecutionContext.DispatchOnMainThread"/>, the exact parameter
     /// extraction / required-validation / reflection-invoke path <c>/api/exec</c> uses, so every per-op
     /// result is shaped identically to running that command standalone.</para>
     ///
     /// <para>Atomicity: the whole batch runs inside one <see cref="AuthoringUndoScope"/>, so all ops
     /// (each of which registers its own Undo operations) collapse into a single Editor Undo step. When
-    /// <c>transactional</c> (the default) and an op fails under <c>on_error=abort</c>, every applied op
+    /// <c>transactional</c> (the default) and an op fails under <c>on-error=abort</c>, every applied op
     /// is reverted with <see cref="Undo.RevertAllDownToGroup(int)"/> — the scene returns to its
     /// pre-batch state and there is nothing left on the Undo stack. Rollback is only real for
     /// Undo-tracked mutations, which is why commands that mutate state OUTSIDE the Undo system
@@ -85,23 +86,22 @@ namespace Unity.Pipeline.Editor.Commands.Batch
         /// <summary>
         /// Commands excluded from batch (structured <c>not_batchable</c> error). These either escape
         /// the "object CRUD with references" scope (build/platform/package/play-mode/recompile), carry
-        /// arbitrary code that belongs in <c>run_script</c> (<c>eval</c>/<c>eval_file</c>/<c>run_script</c>),
+        /// arbitrary code that belongs in <c>run_script</c> (<c>eval</c>/<c>run_script</c>),
         /// can pop modal dialogs that wedge an unattended batch (<c>menu</c>), or would nest a batch
-        /// inside a batch. (The ticket names <c>eval</c>; <c>eval_file</c> is its file-based twin and
-        /// is excluded on the same grounds.)
+        /// inside a batch.
         /// </summary>
         private static readonly HashSet<string> m_ExcludedCommands = new HashSet<string>(StringComparer.Ordinal)
         {
             CommandNames.BuildRun, CommandNames.BuildTargetSwitch,
             CommandNames.EditorPlaymodeStart, CommandNames.EditorPlaymodeStop, CommandNames.EditorPlaymodePause,
-            CommandNames.ScriptRecompile, CommandNames.ScriptEval, CommandNames.ScriptEvalFile, CommandNames.ScriptRun, CommandNames.EditorInvokeMenu, CommandNames.JobBatch,
+            CommandNames.ScriptRecompile, CommandNames.ScriptEval, CommandNames.ScriptRun, CommandNames.EditorInvokeMenu, CommandNames.EditorQuit, CommandNames.JobBatch,
             // A synchronous wait inside a batch cannot make progress: the batch holds the main
             // thread for its whole turn, so the editor state the condition watches cannot change —
             // the wait just burns its full timeout inside the batch. Use an async wait_for before
             // or after the batch instead. (wait_status/wait_cancel are quick reads and stay
             // batchable.)
             CommandNames.JobWait,
-            // Requests a script reload by default (force_domain_reload), on the same grounds as
+            // Requests a script reload by default (force-domain-reload), on the same grounds as
             // recompile: the domain reload tears down the batch mid-run. Listed explicitly because
             // it carries no Player-surface tag, so the runtime-tag guard does not cover it.
             CommandNames.ScriptMethodreloadCleanup,
@@ -154,6 +154,9 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             CommandNames.SettingsAudioSet, CommandNames.SettingsGraphicsSet, CommandNames.SettingsInputSet, CommandNames.LightingSetSettings,
             CommandNames.NavmeshSetSettings, CommandNames.SettingsPhysicsSet, CommandNames.SettingsPlayerSet, CommandNames.SettingsQualitySet,
             CommandNames.SettingsTagsLayersSet, CommandNames.SettingsTimeSet, CommandNames.AuthoringSetRoot,
+#if UNITY_6000_6_OR_NEWER
+            CommandNames.SettingsMultiplayerRolesSet,
+#endif
             // Writes the Run In Background Player Setting and the Pipeline settings file (CLI-1432).
             CommandNames.EditorPlaymodeSetRunInBackground,
             // Animation / Animator / Timeline commands persist their asset with AssetDatabase.SaveAssets.
@@ -178,34 +181,43 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             "results with \"$<id-or-index>.<jsonPath>\" (e.g. \"$0.instanceId\"; \"$$\" escapes a literal '$'). " +
             "transactional=true (default) groups every op into one Undo step and reverts all applied ops if any " +
             "op fails; commands that mutate outside the Undo system (asset/file/settings writes) are rejected " +
-            "unless transactional=false. on_error=abort|continue (continue forces transactional=false); dry_run " +
+            "unless transactional=false. on-error=abort|continue (continue forces transactional=false); dry-run " +
             "validates without mutating; timeout (seconds, default 60) bounds execution — when it is about to run out the " +
             "remaining ops are skipped and a transactional batch rolls back (submit long batches with " +
             "\"job\": true). Excludes " + CommandNames.BuildRun + ", " + CommandNames.BuildTargetSwitch + ", the package commands, " +
             CommandNames.EditorPlaymodeStart + "/stop/pause, " + CommandNames.ScriptRecompile + ", " +
-            CommandNames.ScriptEval + ", " + CommandNames.ScriptEvalFile + ", " + CommandNames.ScriptRun + ", " +
+            CommandNames.ScriptEval + ", " + CommandNames.ScriptRun + ", " +
             CommandNames.EditorInvokeMenu + ", " + CommandNames.SceneOpen + "/" + CommandNames.SceneCreate +
             ", async commands (" + CommandNames.TestRun + "/" + CommandNames.TestList + "), " +
             "runtime-only commands, and nested " + CommandNames.JobBatch + ".",
             MainThreadRequired = true,
-            Tags = new[] { "batch" })]
-        public static BatchResult Batch(
+            Tags = new[] { "batch" },
+            Effect = CommandEffect.Destructive)]
+        internal static ExitCode Batch(CommandContext cmd,
             [CliArg("operations", "Ordered operations to run; each is { id?, command, params }, with command written as \"<group> <name>\" (e.g. \"gameobject create\"). Max 200.", Required = true)] List<BatchOperationInput> operations = null,
-            [CliArg("transactional", "Group all ops into one Undo step and revert every applied op if any op fails. Default true. Forced false when on_error=continue. Rejects commands whose mutations Undo cannot revert (asset/file/settings writes).")] bool transactional = true,
-            [CliArg("on_error", "abort (default): stop at the first failing op. continue: run every op, collecting per-op errors (forces transactional=false).")] string onError = "abort",
-            [CliArg("dry_run", "Validate command names, parameters, reference topology and excluded commands without mutating anything.")] bool dryRun = false,
-            [CliArg("result_fields", "Optional per-op result projection: map of op id-or-index -> array of result field paths to keep (context economy).")] JObject resultFields = null,
+            [CliArg("transactional", "Group all ops into one Undo step and revert every applied op if any op fails. Default true. Forced false when on-error=continue. Rejects commands whose mutations Undo cannot revert (asset/file/settings writes).")] bool transactional = true,
+            [CliArg("on-error", "abort (default): stop at the first failing op. continue: run every op, collecting per-op errors (forces transactional=false).")] string onError = "abort",
+            [CliArg("dry-run", "Validate command names, parameters, reference topology and excluded commands without mutating anything.")] bool dryRun = false,
+            [CliArg("result-fields", "Optional per-op result projection: map of op id-or-index -> array of result field paths to keep (context economy).")] JObject resultFields = null,
             [CliArg("timeout", "Timeout for the whole batch in seconds (default 60). Checked before each op after the first; when it is about to run out the remaining ops are skipped and a transactional batch rolls back. Use \"job\": true for long batches.")] double timeoutInSeconds = 60)
         {
             if (operations == null || operations.Count == 0)
-                throw new ArgumentException(CommandNames.JobBatch + " 'operations' must contain at least one operation.");
+            {
+                cmd.Log.Error(CommandNames.JobBatch + " 'operations' must contain at least one operation.");
+                return ExitCode.InvalidUsage;
+            }
             if (operations.Count > MaxOperations)
-                throw new ArgumentException(
-                    $"{CommandNames.JobBatch} supports at most {MaxOperations} operations, but {operations.Count} were provided.");
+            {
+                cmd.Log.Error($"{CommandNames.JobBatch} supports at most {MaxOperations} operations, but {operations.Count} were provided.");
+                return ExitCode.InvalidUsage;
+            }
 
             onError = string.IsNullOrWhiteSpace(onError) ? "abort" : onError.Trim().ToLowerInvariant();
             if (onError != "abort" && onError != "continue")
-                throw new ArgumentException($"{CommandNames.JobBatch} 'on_error' must be 'abort' or 'continue', got '{onError}'.");
+            {
+                cmd.Log.Error($"{CommandNames.JobBatch} 'on-error' must be 'abort' or 'continue', got '{onError}'.");
+                return ExitCode.InvalidUsage;
+            }
 
             // "continue" collects per-op errors and applies the independent ops, so it cannot also
             // promise an all-or-nothing rollback — it forces transactional off (per the ticket).
@@ -214,10 +226,62 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             var idToIndex = BuildAndValidateIdIndex(operations);
 
             if (dryRun)
-                return DryRun(operations, idToIndex, effectiveTransactional, onError);
+            {
+                var dry = DryRun(operations, idToIndex, effectiveTransactional, onError);
+                cmd.Result.Write(dry);
+                var invalid = dry.Results.Count(r => !r.Success);
+                if (invalid == 0)
+                    return ExitCode.Success;
+                cmd.Log.Error($"{invalid} of {operations.Count} operation(s) failed validation; see each operation's error.");
+                return ExitCode.InvalidUsage;
+            }
 
-            return Execute(operations, idToIndex, effectiveTransactional, onError, resultFields,
-                PipelineTimeout.FromSeconds(timeoutInSeconds));
+            var result = Execute(operations, idToIndex, effectiveTransactional, onError, resultFields,
+                PipelineTimeout.FromSeconds(timeoutInSeconds), cmd.CancellationToken, out var abort);
+            cmd.Result.Write(result);
+            return Report(cmd, result, abort);
+        }
+
+        /// <summary>Why a batch stopped before its operations ran out, other than an operation failing.</summary>
+        private enum BatchAbort { None, Canceled, Timeout }
+
+        /// <summary>
+        /// Logs how an executed batch ended and returns its exit code: a cancelled batch is
+        /// <see cref="ExitCode.Cancelled"/>, a timed-out one <see cref="ExitCode.TimedOut"/>, and any
+        /// operation that failed fails it.
+        /// </summary>
+        private static ExitCode Report(CommandContext cmd, BatchResult result, (BatchAbort kind, string reason) abort)
+        {
+            var reverted = result.Reverted ? " Applied operations were reverted." : "";
+            switch (abort.kind)
+            {
+                case BatchAbort.Canceled:
+                    // At Error, so the reason reaches the reply's error details.
+                    cmd.Log.Error(abort.reason);
+                    return ExitCode.Cancelled;
+                case BatchAbort.Timeout:
+                    cmd.Log.Error(abort.reason);
+                    return ExitCode.TimedOut;
+            }
+
+            var failed = result.Results.Where(r => !r.Success && r.Skipped != true).ToList();
+            if (failed.Count == 0)
+            {
+                cmd.Log.Info($"Applied {result.Applied} operation(s).");
+                return ExitCode.Success;
+            }
+
+            if (result.OnError == "abort")
+            {
+                var op = failed[0];
+                var index = result.Results.IndexOf(op);
+                cmd.Log.Error($"Operation {op.Id ?? index.ToString()} ({op.Command}) failed: {op.Error}{reverted}");
+            }
+            else
+            {
+                cmd.Log.Error($"{failed.Count} of {result.Results.Count} operation(s) failed; see each operation's error.");
+            }
+            return ExitCode.Failed;
         }
 
         /// <summary>
@@ -254,16 +318,18 @@ namespace Unity.Pipeline.Editor.Commands.Batch
         /// cancellation and the timeout are checked, and per-op progress is reported.
         /// </summary>
         private static BatchResult Execute(List<BatchOperationInput> operations, Dictionary<string, int> idToIndex,
-            bool transactional, string onError, JObject resultFields, TimeSpan timeout)
+            bool transactional, string onError, JObject resultFields, TimeSpan timeout, CancellationToken cancellation,
+            out (BatchAbort kind, string reason) abort)
         {
-            var context = CommandContext.Current;
+            abort = (BatchAbort.None, null);
+            var context = CommandExecutionContext.Current;
             if (context == null)
                 throw new InvalidOperationException(
                     CommandNames.JobBatch + " must run inside a pipeline server request (no active server on this thread).");
 
             var result = new BatchResult { Transactional = transactional, OnError = onError };
             var resultsByIndex = new JToken[operations.Count];
-            var stoppedAt = -1;     // index of the op that failed under on_error=abort
+            var stoppedAt = -1;     // index of the op that failed under on-error=abort
             var skippedFrom = -1;   // first op never attempted because of a batch-level abort (timeout/cancel)
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
@@ -278,11 +344,11 @@ namespace Unity.Pipeline.Editor.Commands.Batch
                 {
                     // Cooperative cancellation (detached jobs: POST /api/job/cancel) — abort between
                     // ops and let the transactional rollback below restore the pre-batch state.
-                    if (PipelineCancellation.IsCancellationRequested)
+                    if (PipelineCancellation.IsCancellationRequested || cancellation.IsCancellationRequested)
                     {
-                        result.Error = "batch canceled: cooperative cancellation was requested; " +
+                        abort = (BatchAbort.Canceled, "batch canceled: cooperative cancellation was requested; " +
                             (transactional ? "applied operations were reverted and " : "") +
-                            "remaining operations were skipped.";
+                            "remaining operations were skipped.");
                         skippedFrom = i;
                         break;
                     }
@@ -292,11 +358,11 @@ namespace Unity.Pipeline.Editor.Commands.Batch
                     // run; every later op requires time left before the stop point.
                     if (i > 0 && !PipelineTimeout.IsInfinite(timeout) && stopwatch.Elapsed >= PipelineTimeout.StopBefore(timeout))
                     {
-                        result.Error = $"batch timeout about to run out: {stopwatch.ElapsedMilliseconds}ms elapsed " +
+                        abort = (BatchAbort.Timeout, $"batch timeout about to run out: {stopwatch.ElapsedMilliseconds}ms elapsed " +
                             $"after {i} of {operations.Count} operations ({PipelineTimeout.Describe(timeout)} timeout). " +
                             (transactional ? "Applied operations were reverted and remaining operations were skipped. "
                                            : "Remaining operations were skipped. ") +
-                            "For long batches submit the request with \"job\": true or a larger --timeout.";
+                            "For long batches submit the request with \"job\": true or a larger --timeout.");
                         skippedFrom = i;
                         break;
                     }
@@ -320,8 +386,9 @@ namespace Unity.Pipeline.Editor.Commands.Batch
                         // gate is a one-way latch that never re-arms mid-session, and the batch
                         // holds the main thread for its entire turn — the Editor cannot transition
                         // into a busy state between two ops of the same batch.
-                        var raw = context.DispatchOnMainThread(command, resolvedParams,
+                        var run = context.DispatchOnMainThread(command, resolvedParams,
                             PipelineTimeout.IsInfinite(timeout) ? timeout : timeout - stopwatch.Elapsed);
+                        var raw = run.Value;
 
                         // Capture the result as a token for later references. A serialization failure
                         // here must NOT fail an op that already ran — leave the slot null (a later
@@ -337,19 +404,47 @@ namespace Unity.Pipeline.Editor.Commands.Batch
 
                         opResult.Success = true;
                         opResult.Result = ProjectResult(raw, resultsByIndex[i], op, i, resultFields, opResult, ref remainingResultBytes);
+                        // Its result counts first, so what it wrote beside it can't push the result out.
+                        opResult.Output = Bounded(run.Output, ref remainingResultBytes, opResult);
+                        opResult.Log = Bounded(run.Log, ref remainingResultBytes, opResult);
                         result.Applied++;
                     }
                     catch (Exception ex)
                     {
                         opResult.Success = false;
-                        opResult.Error = ex.Message;
+                        if (ex is NestedCommandFailedException failed)
+                        {
+                            // An exit-code command that failed: its log is the error, which can be
+                            // as long as it logged, so it counts against the result budget like its
+                            // output. However little room is left, the error still says which
+                            // command failed and how: a cut too short to keep that is the summary.
+                            var error = Bounded(failed.Message, ref remainingResultBytes, opResult);
+                            var ended = failed.Summary.Substring(0, failed.Summary.Length - 1);
+                            if (error == null || !error.StartsWith(ended, StringComparison.Ordinal))
+                            {
+                                // The summary goes out even with no room left, so it counts too.
+                                if (error != null)
+                                    remainingResultBytes += System.Text.Encoding.UTF8.GetByteCount(error);
+                                error = failed.Summary;
+                                remainingResultBytes -= System.Text.Encoding.UTF8.GetByteCount(error);
+                            }
+                            opResult.Error = error;
+                            opResult.Output = Bounded(failed.Run.Output, ref remainingResultBytes, opResult);
+                            if (failed.Run.Value != null)
+                                opResult.Result = ProjectResult(failed.Run.Value, TryToken(failed.Run.Value), op, i,
+                                    resultFields, opResult, ref remainingResultBytes);
+                        }
+                        else
+                        {
+                            opResult.Error = ex.Message;
+                        }
 
                         if (onError == "abort")
                         {
                             stoppedAt = i;
                             break;
                         }
-                        // on_error=continue: keep going with the remaining independent ops.
+                        // on-error=continue: keep going with the remaining independent ops.
                     }
                 }
 
@@ -369,7 +464,7 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             }
 
             // Record the operations that were never attempted because the batch aborted (op failure
-            // under on_error=abort, cancellation, or a timeout about to run out), so the caller can see
+            // under on-error=abort, cancellation, or a timeout about to run out), so the caller can see
             // exactly where it stopped.
             var firstSkipped = skippedFrom >= 0 ? skippedFrom
                 : stoppedAt >= 0 ? stoppedAt + 1
@@ -386,6 +481,19 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             }
 
             return result;
+        }
+
+        /// <summary>The result as a token, or null when it can't be serialized.</summary>
+        private static JToken TryToken(object value)
+        {
+            try
+            {
+                return JToken.FromObject(value);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -496,8 +604,7 @@ namespace Unity.Pipeline.Editor.Commands.Batch
 
             if (resolution.Miss != null)
             {
-                var message = ObsoleteCommandNameMessage.ForMiss(resolution.Miss.TypedName, ObsoleteCommandNamesFile.Load())
-                    ?? resolution.Miss.Message;
+                var message = resolution.Miss.Message;
                 // Keep the `unknown command` marker next to the name that missed.
                 var head = $"No command named '{resolution.Miss.TypedName}' is available";
                 throw new ArgumentException(message.StartsWith(head, StringComparison.Ordinal)
@@ -544,19 +651,15 @@ namespace Unity.Pipeline.Editor.Commands.Batch
 
         private static bool IsExcluded(string fullName) => m_ExcludedCommands.Contains(fullName);
 
-        /// <summary>Reject parameter keys that are not parameters of the command (dry-run check).</summary>
+        /// <summary>
+        /// Reject parameter keys that are not parameters of the command (dry-run check), with the
+        /// same rule and wording as a structured request's own <c>parameters</c>.
+        /// </summary>
         private static void ValidateKnownParameters(CommandInfo command, JObject parameters)
         {
-            if (parameters == null)
-                return;
-            var known = new HashSet<string>(command.Parameters.Select(p => p.Name), StringComparer.Ordinal);
-            foreach (var prop in parameters.Properties())
-            {
-                if (!known.Contains(prop.Name))
-                    throw new ArgumentException(
-                        $"Command '{command.FullName}' has no parameter '{prop.Name}' (unknown parameter). " +
-                        $"Known parameters: [{string.Join(", ", known)}].");
-            }
+            var unknown = CommandLineBinder.FindUnknownParameters(command, parameters);
+            if (unknown.Count > 0)
+                throw new ArgumentException(BasePipelineServer.DescribeArgProblems(command, unknown, structured: true));
         }
 
         /// <summary>
@@ -577,7 +680,7 @@ namespace Unity.Pipeline.Editor.Commands.Batch
         }
 
         /// <summary>
-        /// Shape an op's result: apply the optional <c>result_fields</c> projection, then replace an
+        /// Shape an op's result: apply the optional <c>result-fields</c> projection, then replace an
         /// oversized result with a truncation marker. With neither in play the raw result object is
         /// returned unchanged, so it serializes byte-identically to the standalone command.
         /// </summary>
@@ -605,8 +708,8 @@ namespace Unity.Pipeline.Editor.Commands.Batch
                         // A malformed JSONPath must NEVER throw here: by this point the op has
                         // already run and mutated state, and the outer catch would flip its
                         // Success to false — triggering a rollback of a succeeded op under
-                        // on_error=abort, and poisoning later $refs into a perfectly valid
-                        // captured result under on_error=continue. Report the bad path in the
+                        // on-error=abort, and poisoning later $refs into a perfectly valid
+                        // captured result under on-error=continue. Report the bad path in the
                         // projection instead.
                         (invalidPaths ?? (invalidPaths = new List<string>())).Add(path);
                         continue;
@@ -664,7 +767,7 @@ namespace Unity.Pipeline.Editor.Commands.Batch
                     ["length"] = bytes,
                     ["error"] = $"batch aggregate result budget ({MaxBatchResultBytes} bytes) exhausted; " +
                         "the operation ran and later references to it still resolve, only this echoed result was elided. " +
-                        "Use result_fields to project results down, or split the batch.",
+                        "Use result-fields to project results down, or split the batch.",
                     ["preview"] = json.Substring(0, Math.Min(json.Length, 512))
                 };
             }
@@ -673,8 +776,59 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             return projected;
         }
 
+        /// <summary>Ends a text <see cref="Bounded"/> cut.</summary>
+        const string TruncatedMarker = "… (truncated)";
+        /// <summary>The marker's size in UTF-8: the ellipsis takes 3 bytes.</summary>
+        static readonly int TruncatedMarkerBytes = System.Text.Encoding.UTF8.GetByteCount(TruncatedMarker);
+
         /// <summary>
-        /// Look up the projection field list for an op in <c>result_fields</c> (keyed by op id, then
+        /// An op's kept Out or log text, cut to <see cref="MaxPerOpResultBytes"/> and to what is left of
+        /// the batch's result budget, which it counts against; null for none. A cut text ends with a
+        /// marker saying so, or is empty when not even the marker fits.
+        /// </summary>
+        internal static string Bounded(string text, ref int remainingResultBytes) =>
+            Bounded(text, ref remainingResultBytes, null);
+
+        /// <summary><see cref="Bounded(string, ref int)"/>, marking <paramref name="opResult"/> truncated when it cuts.</summary>
+        static string Bounded(string text, ref int remainingResultBytes, BatchOperationResult opResult)
+        {
+            if (string.IsNullOrEmpty(text))
+                return null;
+
+            var limit = Math.Min(MaxPerOpResultBytes, Math.Max(remainingResultBytes, 0));
+            var bytes = System.Text.Encoding.UTF8.GetByteCount(text);
+            if (bytes > limit)
+            {
+                // No room for the marker: nothing of the text fits.
+                if (limit < TruncatedMarkerBytes)
+                {
+                    if (opResult != null)
+                        opResult.ResultTruncated = true;
+                    return string.Empty;
+                }
+
+                // Cut by characters until it fits: a UTF-8 character is 1 to 4 bytes, so dropping
+                // one character per byte over the limit gets there without overshooting much.
+                var room = limit - TruncatedMarkerBytes;
+                var length = Math.Min(text.Length, room);
+                int over;
+                while (length > 0 && (over = System.Text.Encoding.UTF8.GetByteCount(text, 0, length) - room) > 0)
+                    length -= Math.Max((over + 3) / 4, 1);
+                length = Math.Max(length, 0);
+                if (length > 0 && char.IsHighSurrogate(text[length - 1]))
+                    length--;
+                text = text.Substring(0, length) + TruncatedMarker;
+                if (opResult != null)
+                    opResult.ResultTruncated = true;
+                bytes = System.Text.Encoding.UTF8.GetByteCount(text);
+            }
+
+            remainingResultBytes -= bytes;
+            return text;
+        }
+
+        /// <summary>
+        /// Look up the projection field list for an op in <c>result-fields</c> (keyed by op id, then
         /// by index). Returns null when no projection is configured for the op.
         /// </summary>
         private static string[] LookupResultFields(JObject resultFields, BatchOperationInput op, int index)

@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using Unity.Pipeline.Commands;
+using Unity.Pipeline.Models;
 using UnityEngine;
 
 namespace Unity.Pipeline.Editor
@@ -12,11 +13,13 @@ namespace Unity.Pipeline.Editor
     /// track the server across editor events). The owner reads this config when starting; the
     /// settings page drives Start/Stop through the owner and shows live status.
     ///
-    /// Authored settings live in a JSON file under ProjectSettings/ (see <see cref="Save"/> /
+    /// Authored settings live in a JSON file under UserSettings/ (see <see cref="Save"/> /
     /// <see cref="Load"/>) — never as an asset under Assets/, which would ship the package's own
-    /// configuration inside the user's build. Same arrangement as the runtime server's
-    /// RuntimePipelineConfig, and edited the same way, from
-    /// Project Settings > Pipeline > Editor (<see cref="EditorPipelineSettingsProvider"/>).
+    /// configuration inside the user's build, and not under ProjectSettings/ either: they are
+    /// per-user, and the Run In Background override record below changes with Play sessions and
+    /// editor.playmode set_run_in_background, which kept the file in version control's way
+    /// (AUTHAPI-119). Edited from Project Settings > Pipeline > Editor
+    /// (<see cref="EditorPipelineSettingsProvider"/>).
     ///
     /// The file is optional: without it the owner uses the defaults below.
     /// </summary>
@@ -27,6 +30,7 @@ namespace Unity.Pipeline.Editor
         // have to agree — otherwise merely authoring a file, without editing anything in it, would
         // change how the server starts. Naming the value once makes that true by construction
         // instead of leaving it to a test to notice the day they drift apart.
+        internal const bool DefaultHttpEnabled = true;
         internal const ushort DefaultPort = 0;
         internal const bool DefaultAutoStart = true;
         internal const bool DefaultWatchdogEnabled = true;
@@ -37,6 +41,13 @@ namespace Unity.Pipeline.Editor
         internal const bool DefaultAllowBrowserClients = false;
         internal const bool DefaultMethodReloadRepushOnConnect = true;
         internal const bool DefaultRunInBackgroundInPlayMode = false;
+
+        // The HTTP-only settings (m_HttpEnabled, m_Port, m_AllowBrowserClients, the watchdog and
+        // request logging) are drawn by EditorPipelineConfigEditor's "HTTP Service" foldout, not the
+        // generic field loop.
+        [Tooltip("Serve the HTTP API. When off, clients reach the editor through the Pipeline " +
+                 "protocol transport only. Applies on next start.")]
+        [SerializeField] private bool m_HttpEnabled = DefaultHttpEnabled;
 
         [Tooltip("HTTP port for the editor server. 0 = auto-assign from the 7800-7849 range. Applies on next start.")]
         [SerializeField] private ushort m_Port = DefaultPort;
@@ -88,6 +99,8 @@ namespace Unity.Pipeline.Editor
         [HideInInspector, SerializeField] private bool m_RunInBackgroundOriginal;
         [HideInInspector, SerializeField] private bool m_RunInBackgroundCommandOverride;
 
+        /// <summary>Serve the HTTP API. Applies on next start.</summary>
+        public bool HttpEnabled => m_HttpEnabled;
         /// <summary>HTTP port for the editor server. 0 = auto-assign. Applies on next start.</summary>
         public int Port => m_Port;
         /// <summary>Start the server automatically when the editor loads.</summary>
@@ -128,9 +141,9 @@ namespace Unity.Pipeline.Editor
         internal bool RunInBackgroundOriginal => m_RunInBackgroundOriginal;
 
         /// <summary>
-        /// Whether <c>editor.playmode set_run_in_background(enable: true)</c> is in effect. Persists across
-        /// Editor restarts (it lives in this file) until the command is called again with
-        /// <c>enable: false</c>.
+        /// Whether <c>editor.playmode set_run_in_background(enabled: true)</c> is in effect. Lasts until the
+        /// command is called again with <c>enabled: false</c>, or until the Editor quits: quitting puts
+        /// the project's own value back (AUTHAPI-119), and the next load reads that as the override ending.
         /// </summary>
         internal bool RunInBackgroundCommandOverride => m_RunInBackgroundCommandOverride;
 
@@ -167,7 +180,10 @@ namespace Unity.Pipeline.Editor
         public void RestartServer() => PipelineServerStartup.RestartServer();
 
         /// <summary>Project-relative path of the authored settings file (never under Assets/).</summary>
-        private const string SettingsFilePath = "ProjectSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json";
+        private const string SettingsFilePath = "UserSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json";
+
+        /// <summary>Where the settings file lived before AUTHAPI-119. Moved to <see cref="SettingsFilePath"/> when found.</summary>
+        private const string LegacySettingsFilePath = "ProjectSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json";
 
         /// <summary>
         /// Load the authored settings, or null if none have been written yet (callers fall back to
@@ -180,9 +196,15 @@ namespace Unity.Pipeline.Editor
         /// <returns>The authored settings, or null if none exist.</returns>
         public static EditorPipelineConfig Load()
         {
+            MigrateLegacySettingsFile();
             var path = GetAbsoluteSettingsPath();
             if (!File.Exists(path))
-                return null;
+            {
+                // The legacy file could not be moved (locked, say): read it where it is.
+                path = GetAbsolutePath(LegacySettingsFilePath);
+                if (!File.Exists(path))
+                    return null;
+            }
 
             var config = CreateInstance<EditorPipelineConfig>();
             try
@@ -200,7 +222,7 @@ namespace Unity.Pipeline.Editor
         }
 
         /// <summary>
-        /// Persist this instance's current field values to the ProjectSettings/ JSON file, leaving a
+        /// Persist this instance's current field values to the UserSettings/ JSON file, leaving a
         /// write time strictly later than the one already there.
         ///
         /// That guarantee is load-bearing: <see cref="EditorPipelineSettingsProvider"/> detects an
@@ -214,6 +236,7 @@ namespace Unity.Pipeline.Editor
         /// </summary>
         public void Save()
         {
+            MigrateLegacySettingsFile();
             var path = GetAbsoluteSettingsPath();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var previousWrite = File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue;
@@ -247,10 +270,12 @@ namespace Unity.Pipeline.Editor
         /// Move the authored settings file aside, if one exists, so a test run can start from a
         /// clean slate without destroying it. Returns the backup path to pass to
         /// <see cref="RestoreSettingsFileForTesting"/>, or null if there was no file to back up.
-        /// For test fixture setup only.
+        /// A legacy ProjectSettings/ file is parked as well, since the first Load() of the run would
+        /// otherwise copy it back in under the tests' feet. For test fixture setup only.
         /// </summary>
         public static string BackUpSettingsFileForTesting()
         {
+            ParkLegacySettingsFileForTesting();
             var path = GetAbsoluteSettingsPath();
             var backupPath = path + ".test-backup";
 
@@ -292,13 +317,112 @@ namespace Unity.Pipeline.Editor
 
             if (backupPath != null)
                 File.Move(backupPath, path);
+
+            UnparkLegacySettingsFileForTesting();
         }
 
-        private static string GetAbsoluteSettingsPath()
+        private static string LegacyTestBackupPath => GetAbsolutePath(LegacySettingsFilePath) + ".test-backup";
+
+        private static void ParkLegacySettingsFileForTesting()
         {
-            // Application.dataPath is ".../Assets"; ProjectSettings is a sibling directory.
+            var legacyPath = GetAbsolutePath(LegacySettingsFilePath);
+
+            // An interrupted run leaves the committed legacy file parked. Put it back, unless a
+            // legacy file exists again, which the developer restored or edited since: keep both.
+            if (File.Exists(LegacyTestBackupPath))
+            {
+                if (!File.Exists(legacyPath))
+                {
+                    File.Move(LegacyTestBackupPath, legacyPath);
+                }
+                else
+                {
+                    var rescued = $"{LegacyTestBackupPath}-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+                    File.Move(LegacyTestBackupPath, rescued);
+                    Debug.LogWarning(
+                        $"Editor Pipeline: an interrupted test run had left legacy settings at " +
+                        $"'{LegacyTestBackupPath}'. Preserved as '{rescued}' rather than overwritten.");
+                }
+            }
+
+            if (File.Exists(legacyPath))
+                File.Move(legacyPath, LegacyTestBackupPath);
+        }
+
+        /// <summary>
+        /// Teardown: put back the legacy file <see cref="ParkLegacySettingsFileForTesting"/> moved
+        /// aside, replacing any legacy file the test run itself left in its place.
+        /// </summary>
+        private static void UnparkLegacySettingsFileForTesting()
+        {
+            if (!File.Exists(LegacyTestBackupPath))
+                return;
+
+            var legacyPath = GetAbsolutePath(LegacySettingsFilePath);
+            if (File.Exists(legacyPath))
+                File.Delete(legacyPath);
+            File.Move(LegacyTestBackupPath, legacyPath);
+        }
+
+        /// <summary>
+        /// Move a settings file left under ProjectSettings/ by an earlier version to UserSettings/,
+        /// while UserSettings/ has none yet. The package owns this file, not the user, so it moves
+        /// silently. If the move fails, the file stays where it is and <see cref="Load"/> reads it
+        /// from there, until a later call manages the move.
+        /// </summary>
+        private static void MigrateLegacySettingsFile()
+        {
+            var path = GetAbsoluteSettingsPath();
+            var legacyPath = GetAbsolutePath(LegacySettingsFilePath);
+            if (File.Exists(path) || !File.Exists(legacyPath))
+                return;
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.Move(legacyPath, path);
+                // A file in a Perforce workspace that is not checked out is read-only, and a move keeps
+                // the attribute: the settings file has to stay writable for Save().
+                File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        private static string GetAbsoluteSettingsPath() => GetAbsolutePath(SettingsFilePath);
+
+        private static string GetAbsolutePath(string projectRelativePath)
+        {
+            // Application.dataPath is ".../Assets"; UserSettings and ProjectSettings are siblings.
             var projectRoot = Path.GetDirectoryName(Application.dataPath);
-            return Path.Combine(projectRoot, SettingsFilePath);
+            var settingsRoot = GetSettingsProjectRoot(projectRoot, EditorProcessInfo.IsVirtualProjectClone());
+            return Path.Combine(settingsRoot, projectRelativePath);
+        }
+
+        /// <summary>
+        /// The project whose settings this Editor uses. A Multiplayer Play Mode virtual player is a
+        /// project of its own under <c>&lt;mainProject&gt;/Library/VP/&lt;id&gt;</c>, and keeps using the
+        /// main project's settings, as it did when they lived in the ProjectSettings/ it shares.
+        /// </summary>
+        internal static string GetSettingsProjectRoot(string projectRoot, bool isVirtualProjectClone)
+        {
+            if (!isVirtualProjectClone)
+                return projectRoot;
+
+            var virtualProjectsDir = Path.GetDirectoryName(projectRoot);
+            var mainProjectRoot = Path.GetDirectoryName(Path.GetDirectoryName(virtualProjectsDir));
+            if (mainProjectRoot == null)
+                return projectRoot;
+
+            var isUnderMainProject = string.Equals(
+                Path.GetFullPath(EditorInstanceDescriptor.GetVirtualProjectsDir(mainProjectRoot)),
+                Path.GetFullPath(virtualProjectsDir),
+                StringComparison.OrdinalIgnoreCase);
+            return isUnderMainProject ? mainProjectRoot : projectRoot;
         }
 
         private void OnValidate() => Sanitize();

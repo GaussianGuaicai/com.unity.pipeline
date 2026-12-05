@@ -29,27 +29,27 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         const int MinPort = 0, MaxPort = 65535;
         const int MinMaxWorkItemsPerFrame = 1, MaxMaxWorkItemsPerFrame = 50;
 
-        [CliGroupCommand(Group, "Read Pipeline Runtime settings (enableInDevelopmentBuilds, enableInReleaseBuilds, port, enableAuditLogging, autoStart, maxWorkItemsPerFrame). Reports the settings in effect, falling back to built-in defaults when none have been authored; never creates the settings file. The two toggles are reported for the active build target.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" })]
-        public static ProjectSettingsResponse Get() => ProjectSettingsCommand.Get(Domain, Read);
+        [CliGroupCommand(Group, "Read Pipeline Runtime settings (enable-in-development-builds, enable-in-release-builds, port, enable-audit-logging, auto-start, max-work-items-per-frame). Reports the settings in effect, falling back to built-in defaults when none have been authored; never creates the settings file. The two toggles are reported for the active build target.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" }, Effect = CommandEffect.ReadOnly)]
+        internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Change Pipeline Runtime settings. Requires confirm=true; use dry_run to preview. Not undoable via Ctrl+Z. Refused while in Play Mode: the running driver already loaded its own settings, so a change would silently not apply until the next Play session or build. port and maxWorkItemsPerFrame are rejected outright if outside the same bounds the Project Settings page enforces.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" })]
-        public static ProjectSettingsResponse Set(
+        [CliGroupCommand(Group, "Change Pipeline Runtime settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Refused while in Play Mode: the running driver already loaded its own settings, so a change would silently not apply until the next Play session or build. port and max-work-items-per-frame are rejected outright if outside the same bounds the Project Settings page enforces.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" }, Effect = CommandEffect.Destructive)]
+        internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Fields to change; omitted fields are left unchanged.")] RuntimePipelineSettingsInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
-            [CliArg("dry_run", "Preview the change without applying it.")] bool dryRun = false)
+            [CliArg("dry-run", "Preview the change without applying it.")] bool dryRun = false)
         {
             if (settings == null)
-                return ProjectSettingsResponse.Fail(Domain, "No 'settings' object provided.");
+                return ProjectSettingsCommand.Fail(cmd, ExitCode.InvalidUsage, "No 'settings' object provided.");
 
             if (settings.HasLegacyEnableInBuilds)
             {
-                return ProjectSettingsResponse.Fail(Domain,
-                    "'enableInBuilds' was removed. Use 'enableInDevelopmentBuilds' and 'enableInReleaseBuilds' instead.");
+                return ProjectSettingsCommand.Fail(cmd, ExitCode.InvalidUsage,
+                    "'enableInBuilds' was removed. Use 'enable-in-development-builds' and 'enable-in-release-builds' instead.");
             }
 
             if (EditorApplication.isPlaying)
             {
-                return ProjectSettingsResponse.Fail(Domain,
+                return ProjectSettingsCommand.Fail(cmd, ExitCode.Failed,
                     "Refused: Pipeline Runtime settings are read-only while in Play Mode — the running " +
                     "driver already loaded its own settings, so a change here would silently not apply " +
                     "until the next Play session or build.");
@@ -59,9 +59,9 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
             if (settings.Port.HasValue && (settings.Port.Value < MinPort || settings.Port.Value > MaxPort))
                 violations.Add($"port {settings.Port.Value} out of range ({MinPort}..{MaxPort}).");
             if (settings.MaxWorkItemsPerFrame.HasValue && (settings.MaxWorkItemsPerFrame.Value < MinMaxWorkItemsPerFrame || settings.MaxWorkItemsPerFrame.Value > MaxMaxWorkItemsPerFrame))
-                violations.Add($"maxWorkItemsPerFrame {settings.MaxWorkItemsPerFrame.Value} out of range ({MinMaxWorkItemsPerFrame}..{MaxMaxWorkItemsPerFrame}).");
+                violations.Add($"max-work-items-per-frame {settings.MaxWorkItemsPerFrame.Value} out of range ({MinMaxWorkItemsPerFrame}..{MaxMaxWorkItemsPerFrame}).");
             if (violations.Count > 0)
-                return ProjectSettingsResponse.Fail(Domain, string.Join("; ", violations));
+                return ProjectSettingsCommand.Fail(cmd, ExitCode.InvalidUsage, string.Join("; ", violations));
 
             var config = RuntimePipelineSettingsProvider.LoadOrCreateConfig();
             try
@@ -75,24 +75,24 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 var releaseTargets = TargetsToRetarget(settings.EnableInReleaseBuilds, PipelineBuildSymbols.Release);
 
                 if (developmentTargets.Length > 0)
-                    changes.Add($"enableInDevelopmentBuilds -> {settings.EnableInDevelopmentBuilds.Value} for {string.Join(", ", developmentTargets)}");
+                    changes.Add($"enable-in-development-builds -> {settings.EnableInDevelopmentBuilds.Value} for {string.Join(", ", developmentTargets)}");
                 if (releaseTargets.Length > 0)
-                    changes.Add($"enableInReleaseBuilds -> {settings.EnableInReleaseBuilds.Value} for {string.Join(", ", releaseTargets)}");
+                    changes.Add($"enable-in-release-builds -> {settings.EnableInReleaseBuilds.Value} for {string.Join(", ", releaseTargets)}");
 
                 var changesBeforeConfigFields = changes.Count;
                 if (settings.Port.HasValue && settings.Port.Value != config.port)
                     changes.Add($"port {config.port} -> {settings.Port.Value}");
                 if (settings.EnableAuditLogging.HasValue && settings.EnableAuditLogging.Value != config.enableAuditLogging)
-                    changes.Add($"enableAuditLogging {config.enableAuditLogging} -> {settings.EnableAuditLogging.Value}");
+                    changes.Add($"enable-audit-logging {config.enableAuditLogging} -> {settings.EnableAuditLogging.Value}");
                 if (settings.AutoStart.HasValue && settings.AutoStart.Value != config.autoStart)
-                    changes.Add($"autoStart {config.autoStart} -> {settings.AutoStart.Value}");
+                    changes.Add($"auto-start {config.autoStart} -> {settings.AutoStart.Value}");
                 if (settings.MaxWorkItemsPerFrame.HasValue && settings.MaxWorkItemsPerFrame.Value != config.maxWorkItemsPerFrame)
-                    changes.Add($"maxWorkItemsPerFrame {config.maxWorkItemsPerFrame} -> {settings.MaxWorkItemsPerFrame.Value}");
+                    changes.Add($"max-work-items-per-frame {config.maxWorkItemsPerFrame} -> {settings.MaxWorkItemsPerFrame.Value}");
 
                 var configChanged = changes.Count > changesBeforeConfigFields;
 
                 if (changes.Count == 0)
-                    return NoChanges();
+                    return ProjectSettingsCommand.NoChanges(cmd, Domain, Read);
 
                 var planText = "Set Pipeline Runtime settings: " + string.Join("; ", changes);
 
@@ -120,7 +120,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 // domain reload before issuing the next command.
                 var requiresDomainReload = developmentTargets.Length > 0 || releaseTargets.Length > 0;
 
-                return ProjectSettingsCommand.Apply(Domain, confirm, dryRun, settings, () => planText, Apply, Read,
+                return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read,
                     requiresDomainReload: requiresDomainReload);
             }
             finally
@@ -142,13 +142,6 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 : System.Array.Empty<string>();
         }
 
-        static ProjectSettingsResponse NoChanges()
-        {
-            var response = ProjectSettingsCommand.Get(Domain, Read);
-            response.Message = "No changes specified; nothing to apply.";
-            return response;
-        }
-
         static Dictionary<string, object> Read()
         {
             var config = RuntimePipelineSettingsProvider.LoadOrCreateConfig();
@@ -156,12 +149,12 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
             {
                 return new Dictionary<string, object>
                 {
-                    ["enableInDevelopmentBuilds"] = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Development),
-                    ["enableInReleaseBuilds"] = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Release),
+                    ["enable-in-development-builds"] = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Development),
+                    ["enable-in-release-builds"] = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Release),
                     ["port"] = config.port,
-                    ["enableAuditLogging"] = config.enableAuditLogging,
-                    ["autoStart"] = config.autoStart,
-                    ["maxWorkItemsPerFrame"] = config.maxWorkItemsPerFrame
+                    ["enable-audit-logging"] = config.enableAuditLogging,
+                    ["auto-start"] = config.autoStart,
+                    ["max-work-items-per-frame"] = config.maxWorkItemsPerFrame
                 };
             }
             finally
@@ -174,22 +167,22 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
     /// <summary>Pipeline Runtime settings to change. Null/omitted fields are left unchanged.</summary>
     class RuntimePipelineSettingsInput : IStructuredCommandInput
     {
-        [CliArg("enableInDevelopmentBuilds", "Compile the Pipeline into development builds. Writes a scripting define symbol for every installed build target, so it triggers a recompile.")]
+        [CliArg("enable-in-development-builds", "Compile the Pipeline into development builds. Writes a scripting define symbol for every installed build target, so it triggers a recompile.")]
         public bool? EnableInDevelopmentBuilds { get; set; }
 
-        [CliArg("enableInReleaseBuilds", "Compile the Pipeline into release builds. SECURITY WARNING: a release build carrying the Pipeline exposes code execution over a local HTTP server.")]
+        [CliArg("enable-in-release-builds", "Compile the Pipeline into release builds. SECURITY WARNING: a release build carrying the Pipeline exposes code execution over a local HTTP server.")]
         public bool? EnableInReleaseBuilds { get; set; }
 
         [CliArg("port", "HTTP port for the Pipeline server. 0 = auto-assign from range 7900-7999.")]
         public int? Port { get; set; }
 
-        [CliArg("enableAuditLogging", "Log every remote request for security auditing.")]
+        [CliArg("enable-audit-logging", "Log every remote request for security auditing.")]
         public bool? EnableAuditLogging { get; set; }
 
-        [CliArg("autoStart", "Start the server automatically when the Player boots (or Play Mode is entered).")]
+        [CliArg("auto-start", "Start the server automatically when the Player boots (or Play Mode is entered).")]
         public bool? AutoStart { get; set; }
 
-        [CliArg("maxWorkItemsPerFrame", "Maximum work items the dispatcher processes per frame.")]
+        [CliArg("max-work-items-per-frame", "Maximum work items the dispatcher processes per frame.")]
         public int? MaxWorkItemsPerFrame { get; set; }
 
         // Private, so the schema does not advertise it; Newtonsoft still fills it.

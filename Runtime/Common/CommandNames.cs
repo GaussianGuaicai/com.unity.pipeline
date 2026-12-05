@@ -59,8 +59,9 @@ namespace Unity.Pipeline.Commands
         internal const string BuildTargetSwitchStatus = "build.target switch_status";
 
         // capture
+        internal const string CaptureEditorWindow = "capture editor_window";
         internal const string CaptureGameView = "capture game_view";
-        internal const string CaptureScreenshot = "capture screenshot";
+        internal const string CaptureSceneView = "capture scene_view";
 #if UNITY_6000_7_OR_NEWER
         // Declared only on 6000.7+, like the commands themselves.
         internal const string CaptureEditorElement = "capture editor_element";
@@ -82,12 +83,29 @@ namespace Unity.Pipeline.Commands
         // diagnostics
         internal const string DiagnosticsAuditStatus = "diagnostics audit_status";
         internal const string DiagnosticsGetPerformance = "diagnostics get_performance";
+        internal const string DiagnosticsMemorySnapshot = "diagnostics memory_snapshot";
+        internal const string DiagnosticsMemorySnapshotStatus = "diagnostics memory_snapshot_status";
+        internal const string DiagnosticsProfilerClose = "diagnostics profiler_close";
+        internal const string DiagnosticsProfilerConnect = "diagnostics profiler_connect";
+        internal const string DiagnosticsProfilerCounters = "diagnostics profiler_counters";
+        internal const string DiagnosticsProfilerFrame = "diagnostics profiler_frame";
+        internal const string DiagnosticsProfilerMarkers = "diagnostics profiler_markers";
+        internal const string DiagnosticsProfilerRecord = "diagnostics profiler_record";
+        internal const string DiagnosticsProfilerRecordStatus = "diagnostics profiler_record_status";
+        internal const string DiagnosticsProfilerRecordStop = "diagnostics profiler_record_stop";
+        internal const string DiagnosticsProfilerSample = "diagnostics profiler_sample";
+        internal const string DiagnosticsProfilerSession = "diagnostics profiler_session";
+        internal const string DiagnosticsProfilerSummary = "diagnostics profiler_summary";
+        internal const string DiagnosticsProfilerTargets = "diagnostics profiler_targets";
+        internal const string DiagnosticsRecentAnalytics = "diagnostics recent_analytics";
+        internal const string DiagnosticsRecordAnalytics = "diagnostics record_analytics";
         internal const string DiagnosticsReportEvals = "diagnostics report_evals";
         internal const string DiagnosticsRunAudit = "diagnostics run_audit";
 
         // editor
         internal const string EditorFocus = "editor focus";
         internal const string EditorInvokeMenu = "editor invoke_menu";
+        internal const string EditorQuit = "editor quit";
         internal const string EditorSaveAll = "editor save_all";
         internal const string EditorSearch = "editor search";
         internal const string EditorSetAutoTick = "editor set_auto_tick";
@@ -150,6 +168,9 @@ namespace Unity.Pipeline.Commands
         internal const string PackageSearch = "package search";
         internal const string PackageStatus = "package status";
 
+        // pipeline
+        internal const string PipelineListCommands = "pipeline list_commands";
+
         // prefab
         internal const string PrefabApplyOverrides = "prefab apply_overrides";
         internal const string PrefabCreate = "prefab create";
@@ -178,7 +199,6 @@ namespace Unity.Pipeline.Commands
         internal const string ScriptAttach = "script attach";
         internal const string ScriptCreate = "script create";
         internal const string ScriptEval = "script eval";
-        internal const string ScriptEvalFile = "script eval_file";
         internal const string ScriptRecompile = "script recompile";
         internal const string ScriptRecompileStatus = "script recompile_status";
         internal const string ScriptRun = "script run";
@@ -201,6 +221,12 @@ namespace Unity.Pipeline.Commands
 
         // settings.physics
         internal const string SettingsPhysicsSet = "settings.physics set";
+
+#if UNITY_6000_6_OR_NEWER
+        // settings.multiplayer_roles: declared only on 6000.6+, like the commands themselves.
+        internal const string SettingsMultiplayerRolesGet = "settings.multiplayer_roles get";
+        internal const string SettingsMultiplayerRolesSet = "settings.multiplayer_roles set";
+#endif
 
         // settings.player
         internal const string SettingsPlayerGet = "settings.player get";

@@ -10,13 +10,24 @@ Run multiple registered commands in one transactional request.
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | `operations` | yes | – | Ordered list of operations, each `{ id?, command, params }`. Max 200. |
-| `transactional` | no | `true` | Group every op into one Editor Undo step and revert all applied ops if any op fails. Forced `false` when `on_error=continue`. Rejects commands whose mutations Undo cannot revert (see [Transactional restrictions](#transactional-restrictions)). |
-| `on_error` | no | `abort` | `abort`: stop at the first failing op. `continue`: run every op, collecting per-op errors (forces `transactional=false`). |
-| `dry_run` | no | `false` | Validate command names, parameters, reference topology, and excluded/non-batchable commands without mutating anything. |
-| `result_fields` | no | – | Optional per-op result projection: a map of op id-or-index → array of result field paths to keep (context economy). |
+| `transactional` | no | `true` | Group every op into one Editor Undo step and revert all applied ops if any op fails. Forced `false` when `on-error=continue`. Rejects commands whose mutations Undo cannot revert (see [Transactional restrictions](#transactional-restrictions)). |
+| `on-error` | no | `abort` | `abort`: stop at the first failing op. `continue`: run every op, collecting per-op errors (forces `transactional=false`). |
+| `dry-run` | no | `false` | Validate command names, parameters, reference topology, and excluded/non-batchable commands without mutating anything. |
+| `result-fields` | no | – | Optional per-op result projection: a map of op id-or-index → array of result field paths to keep (context economy). |
 | `timeout` | no | `60` | Timeout for the whole batch, in seconds. Checked before each op after the first; when it is about to run out, the remaining ops are skipped and a transactional batch rolls back. |
 
-**Returns:** `BatchResult` — `{ results: [{ id?, command, success, result? | error?, skipped?, resultTruncated?, revertible? }], applied, reverted, transactional, onError, error?, undoGroup?, dryRun?, valid? }`. The batch-level `error` is set only for aborts not attributable to a single op ("batch time budget exceeded", "batch canceled").
+**Returns:** `BatchResult` — `{ results: [{ id?, command, success, result? | error?, output?, log?, skipped?, resultTruncated?, revertible? }], applied, reverted, transactional, onError, undoGroup?, dryRun?, valid? }`, written whether or not the batch succeeded.
+
+**Exit codes:** `Success` when every op succeeded (or, on a dry run, validated). Otherwise:
+
+| Outcome | Exit code | stderr |
+|---------|-----------|--------|
+| An op failed under `on-error=abort` | `Failed` (6) | the failing op and its error, and whether applied ops were reverted |
+| One or more ops failed under `on-error=continue` | `Failed` (6) | how many ops failed; each op's `error` says why |
+| The timeout was about to run out | `TimedOut` (14) | "batch timeout about to run out", with how far it got |
+| The job was canceled | `Cancelled` (130) | "batch canceled", with how far it got; also in the job's `errorDetails` |
+| A dry run found invalid ops (`valid: false`) | `InvalidUsage` (2) | how many ops failed validation |
+| No operations, more than 200, an unknown `on-error`, or a malformed op `id` | `InvalidUsage` (2) | the error; no result is written |
 
 **Notes:** Runs on the main thread. Each sub-operation goes through the same dispatch path as `/api/exec`, so its result is shaped identically to running that command standalone.
 
@@ -44,10 +55,10 @@ Any **string** value in a later op's `params` may reference an earlier op's resu
 - `<jsonPath>` is a Newtonsoft SelectToken path into that op's result, e.g. `instanceId`, `components[0].instanceId`.
 - `"$$"` escapes a literal `$` (so `"$$5"` is the literal string `"$5"`).
 - References are **backward-only** and resolved as **whole values** (the entire string must be the reference). The substituted JSON token keeps its type, so a numeric `instanceId` deserializes into an `ObjectRef` parameter exactly as a literal would. References may appear anywhere in the parameter tree (including inside nested objects/arrays).
-- Referencing an op that **failed** or was **skipped** errors explicitly (this can happen under `on_error=continue`); referencing a succeeded op that **returned no result** errors with "returned no result". A reference never silently resolves to `null`.
-- References always resolve against the **full** result of the earlier op, even when the reported copy was truncated or projected via `result_fields`.
-- **Result size bounds** (both measured in serialized UTF-8 bytes, i.e. wire size): a single op's reported result above **16 KiB** is replaced by a truncation marker (`resultTruncated: true` + a preview), and the **aggregate** of all reported results in one batch is bounded to **256 KiB** — past that, later results are elided the same way (the ops still execute; only the echoed copy is dropped). Use `result_fields` to project results down when a batch reads large objects.
-- A malformed `result_fields` path never fails its op (the op has already executed); the bad path is reported inside the projection as `invalidResultFields`.
+- Referencing an op that **failed** or was **skipped** errors explicitly (this can happen under `on-error=continue`); referencing a succeeded op that **returned no result** errors with "returned no result". A reference never silently resolves to `null`.
+- References always resolve against the **full** result of the earlier op, even when the reported copy was truncated or projected via `result-fields`.
+- **Result size bounds** (both measured in serialized UTF-8 bytes, i.e. wire size): a single op's reported result above **16 KiB** is replaced by a truncation marker (`resultTruncated: true` + a preview), and the **aggregate** of all reported results in one batch is bounded to **256 KiB** — past that, later results are elided the same way (the ops still execute; only the echoed copy is dropped). Use `result-fields` to project results down when a batch reads large objects.
+- A malformed `result-fields` path never fails its op (the op has already executed); the bad path is reported inside the projection as `invalidResultFields`.
 
 Example — create a GameObject, add a Rigidbody to it, then set the Rigidbody's mass:
 
@@ -61,9 +72,18 @@ Example — create a GameObject, add a Rigidbody to it, then set the Rigidbody's
 }
 ```
 
+#### Commands that take a `CommandContext`
+
+A command that takes a `CommandContext` and returns its `ExitCode` (not a `Task<ExitCode>`, which a batch refuses like any async command) runs in a batch like any other, with these differences, since the batch's own reply carries what it produces:
+
+- The result it writes through `Result.Write` is the op's `result`; records it writes through `Result.WriteRecord` are the op's `result` as a list. References and `result-fields` read it as they read any result.
+- Any exit code other than `ExitCode.Success` fails the op: `on-error=abort` stops the batch, and a transactional batch rolls back. The op's `error` names the exit code, followed by what the command logged to Error; that log counts against the result size bounds like `output`, and when too little room is left to keep the command's name, `error` only names the command and its exit code. A command that throws fails the op the same way, with what it threw logged last. A result the failing command wrote is still reported as the op's `result`, but later ops can't reference it.
+- What it writes to `Std.Out` is kept in the op's `output`, whether it succeeded or failed. What a command that succeeded logged to Error, such as a warning, is in `log`. Both count against the result size bounds above, after the op's `result`, and are cut past them; a cut sets `resultTruncated`.
+- It logs at the batch request's `--log-level`, reads nothing from `Std.In`, and its `Arguments` are empty: its parameters come by name in `params`.
+
 #### Atomicity
 
-The whole batch runs inside one `AuthoringUndoScope`, so every op (each of which registers its own Undo operations) collapses into a **single** Editor Undo step. When `transactional` (the default) and the batch aborts — an op fails under `on_error=abort`, the time budget runs out, or the job is canceled — every applied op is reverted with `Undo.RevertAllDownToGroup` (including partial mutations registered by the failing op itself), the scene returns to its pre-batch state, and nothing is left on the Undo stack. `reverted: true` and the failing op's `error` are reported.
+The whole batch runs inside one `AuthoringUndoScope`, so every op (each of which registers its own Undo operations) collapses into a **single** Editor Undo step. When `transactional` (the default) and the batch aborts — an op fails under `on-error=abort`, the time budget runs out, or the job is canceled — every applied op is reverted with `Undo.RevertAllDownToGroup` (including partial mutations registered by the failing op itself), the scene returns to its pre-batch state, and nothing is left on the Undo stack. `reverted: true` and the failing op's `error` are reported, and the batch fails.
 
 #### Transactional restrictions
 
@@ -74,7 +94,7 @@ The non-revertible set (v1 — a curated list, pending per-command `Revertible` 
 - **Assets & files:** `asset create`, `asset import`, `asset move`, `asset copy`, `asset rename`, `asset delete`, `asset create_folder`, `asset set_import_settings`, `asset write_text`, `script create`
 - **Prefab assets:** `prefab create`, `prefab create_variant`, `prefab apply_overrides`, `prefab save_contents` (scene-side prefab ops — `prefab instantiate`, `prefab unpack`, `prefab revert_overrides` — are Undo-tracked and stay fully batchable)
 - **Scene persistence & build list:** `scene save`, `editor save_all`, `scene add_to_build`, `scene remove_from_build`, `build set_settings`
-- **Settings:** `settings.audio set`, `settings.graphics set`, `settings.input set`, `lighting set_settings`, `navmesh set_settings`, `settings.physics set`, `settings.player set`, `settings.quality set`, `settings.tags_layers set`, `settings.time set`, `authoring set_root`, `editor.playmode set_run_in_background`
+- **Settings:** `settings.audio set`, `settings.graphics set`, `settings.input set`, `lighting set_settings`, `navmesh set_settings`, `settings.physics set`, `settings.player set`, `settings.quality set`, `settings.tags_layers set`, `settings.time set`, `settings.multiplayer_roles set` (6000.6+), `authoring set_root`, `editor.playmode set_run_in_background`
 - **Animation / Timeline assets:** `animation.clip create`, `animation.clip set_curve`, `animation.clip remove_curve`, `animation.animator create_controller`, `animation.animator add_layer`, `animation.animator add_parameter`, `animation.animator add_state`, `animation.animator add_transition`, `animation.timeline create`, `animation.timeline add_track`, `animation.timeline add_clip`
 - **Materials:** `material set_properties` (persists the `.mat` asset to disk)
 - **Baking:** `lighting bake`, `lighting clear_bake`, `navmesh bake`, `navmesh bake_surfaces`, `navmesh clear_bake`, `occlusion bake`, `occlusion clear_bake`
@@ -83,18 +103,18 @@ The non-revertible set (v1 — a curated list, pending per-command `Revertible` 
 
 #### Timing, budget and cancellation
 
-The batch executes in a **single main-thread turn** — the Editor UI is frozen for its duration, bounded by `timeout` (frame-spanning execution is future work). The elapsed time is checked cooperatively before each op after the first; when the timeout is about to run out, the remaining ops are reported `skipped: true`, the batch-level `error` is set to "batch timeout about to run out", and a transactional batch rolls back. For long batches, submit the request as a detached job (`"job": true` on `/api/exec`), which has no timeout — jobs also make the batch cancelable: cooperative cancellation (`POST /api/job/cancel`) is checked between ops and aborts the batch the same way ("batch canceled"). Per-op progress is reported (`op i/n: <command>`) and visible via `GET /api/progress`.
+The batch executes in a **single main-thread turn** — the Editor UI is frozen for its duration, bounded by `timeout` (frame-spanning execution is future work). The elapsed time is checked cooperatively before each op after the first; when the timeout is about to run out, the remaining ops are reported `skipped: true`, the batch fails with "batch timeout about to run out" on stderr, and a transactional batch rolls back. For long batches, submit the request as a detached job (`"job": true` on `/api/exec`), which has no timeout — jobs also make the batch cancelable: cooperative cancellation (`POST /api/job/cancel`) is checked between ops and aborts the batch the same way, exiting `Cancelled` with "batch canceled" on stderr. Per-op progress is reported (`op i/n: <command>`) and visible via `GET /api/progress`.
 
 #### Dry run
 
-`dry_run: true` validates without executing anything: it catches unknown commands, excluded/non-batchable (`not_batchable`) commands, transactional rejections (`not_batchable_transactional`), unknown/missing parameters, and unresolvable reference topology (unknown or forward references). It mutates nothing and reports `valid` plus a per-op `success`/`error`.
+`dry-run: true` validates without executing anything: it catches unknown commands, excluded/non-batchable (`not_batchable`) commands, transactional rejections (`not_batchable_transactional`), unknown/missing parameters, and unresolvable reference topology (unknown or forward references). It mutates nothing and reports `valid` plus a per-op `success`/`error`.
 
 #### Excluded commands
 
 The following are rejected with a structured `not_batchable` error:
 
 - **Out of scope:** `build run`, `build.target switch`, every command in the `package` group, `editor.playmode start`/`editor.playmode stop`/`editor.playmode pause`, `script recompile`
-- **Arbitrary code:** `script eval`, `script eval_file`, `script run`, and nested `job batch`
+- **Arbitrary code:** `script eval`, `script run`, and nested `job batch`
 - **Modal-dialog hazard:** `editor invoke_menu` (menu items can open modal dialogs that wedge an unattended batch)
 - **Cannot make progress:** synchronous `job wait` — the batch holds the main thread for its whole turn, so the editor state a condition watches cannot change; the wait would just burn its timeout inside the batch. Run an async `job wait` before/after the batch instead (`job wait_status`/`job wait_cancel` are quick reads and stay batchable)
 - **Undo-stack wipe:** `scene open`, `scene create`

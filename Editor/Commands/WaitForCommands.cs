@@ -16,7 +16,7 @@ namespace Unity.Pipeline.Editor.Commands
     /// <summary>
     /// Server-side condition waiting (AUTHAPI-25): <c>wait_for</c> blocks until a runtime/editor
     /// member condition holds — evaluated per editor frame on the main thread — then optionally acts
-    /// in that same frame (<c>on_met.capture</c>/<c>pause</c>). This replaces the dominant agent
+    /// in that same frame (<c>on-met.capture</c>/<c>pause</c>). This replaces the dominant agent
     /// anti-pattern of client-side polling loops (read a value via eval, sleep in the client, repeat),
     /// which is slow and can miss short-lived states across client round-trips.
     ///
@@ -26,7 +26,7 @@ namespace Unity.Pipeline.Editor.Commands
     /// serializes commands, so every other command — including one whose effect the condition is
     /// waiting for — queues behind it until it resolves (a self-deadlock that only breaks at the
     /// timeout). Synchronous waits are therefore only for SHORT, self-contained conditions; pass
-    /// <c>async=true</c> for anything else to get a <c>wait_id</c> back immediately and poll
+    /// <c>async=true</c> for anything else to get a <c>wait-id</c> back immediately and poll
     /// <c>wait_status</c> / cancel with <c>wait_cancel</c> while other commands keep executing.
     /// </summary>
 #if UNITY_6000_5_OR_NEWER
@@ -44,7 +44,7 @@ namespace Unity.Pipeline.Editor.Commands
             { "equals", "notEquals", "greaterThan", "lessThan", "contains", "changed" };
 
         /// <summary>
-        /// The action used for <c>on_met.capture</c>, indirected so tests can observe that it runs in
+        /// The action used for <c>on-met.capture</c>, indirected so tests can observe that it runs in
         /// the same frame the condition holds without requiring a GPU (the real capture path needs
         /// one). Mirrors <c>RecompileCommand.s_FocusAction</c>.
         /// </summary>
@@ -62,22 +62,35 @@ namespace Unity.Pipeline.Editor.Commands
         [CliGroupCommand(Group,
             "Wait server-side until a member condition holds, then optionally act in the same frame. Sync waits hold the exec queue (every other command waits behind them, including one the condition may depend on) — keep them short and self-contained; set async=true and poll " + CommandNames.JobWaitStatus + " for anything else.",
             MainThreadRequired = false,
-            Tags = new[] { "wait" })]
-        public static object Wait(
-            [CliArg("condition", "Condition to wait for: { member, target?, findType?, op, value }. member is a dotted path (static, or instance under target/findType); op is equals|notEquals|greaterThan|lessThan|contains|changed.", Required = true)]
+            Tags = new[] { "wait" },
+            Effect = CommandEffect.Destructive)]
+        internal static ExitCode Wait(CommandContext cmd,
+            [CliArg("condition", "Condition to wait for: { member, target?, find-type?, op, value }. member is a dotted path (static, or instance under target/find-type); op is equals|notEquals|greaterThan|lessThan|contains|changed.", Required = true)]
             WaitConditionInput condition = null,
             [CliArg("timeout", "Maximum seconds to wait (default 30, clamped to 0-600). A sync wait reports timedOut slightly before it, so the reply lands first.")]
             double timeoutInSeconds = 30,
-            [CliArg("poll_interval_ms", "How often to re-check the condition, in milliseconds (default 100, clamped to 16-5000; must be finite).")]
+            [CliArg("poll-interval-ms", "How often to re-check the condition, in milliseconds (default 100, clamped to 16-5000; must be finite).")]
             double pollIntervalMs = 100,
-            [CliArg("on_met", "Follow-up run in the same editor frame the condition first holds: { capture: { view, source, save_path, width, height, include_image }, pause }.")]
+            [CliArg("on-met", "Follow-up run in the same editor frame the condition first holds: { capture: { view, source, output-path, width, height, include-image }, pause }.")]
             WaitOnMetInput onMet = null,
-            [CliArg("return_history", "Include the observed value/timestamp samples (a ring buffer of the last 200, so the tail near the transition is kept).")]
+            [CliArg("return-history", "Include the observed value/timestamp samples (a ring buffer of the last 200, so the tail near the transition is kept).")]
             bool returnHistory = false,
-            [CliArg("tolerate_missing", "Treat resolution failures (type/member/instance not found) as condition-not-met and retry until timeout, instead of failing fast. Enables waiting for something to exist (e.g. a spawned object via findType).")]
+            [CliArg("tolerate-missing", "Treat resolution failures (type/member/instance not found) as condition-not-met and retry until timeout, instead of failing fast. Enables waiting for something to exist (e.g. a spawned object via find-type).")]
             bool tolerateMissing = false,
-            [CliArg("async", "Return a wait_id immediately and evaluate in the background; poll " + CommandNames.JobWaitStatus + " and cancel with " + CommandNames.JobWaitCancel + ". Use this for long waits and whenever the condition depends on a command you still need to issue — a sync wait blocks it.")]
+            [CliArg("async", "Return a wait-id immediately and evaluate in the background; poll " + CommandNames.JobWaitStatus + " and cancel with " + CommandNames.JobWaitCancel + ". Use this for long waits and whenever the condition depends on a command you still need to issue — a sync wait blocks it.")]
             bool async = false)
+        {
+            return Report(cmd, RunWait(condition, timeoutInSeconds, pollIntervalMs, onMet, returnHistory, tolerateMissing, async));
+        }
+
+        /// <summary>
+        /// Runs a <c>job wait</c>: registers it and, unless <paramref name="async"/>, polls it until it
+        /// resolves. Throws <see cref="ArgumentException"/> for an invalid condition or interval, and
+        /// <see cref="InvalidOperationException"/> when the concurrency cap is reached.
+        /// </summary>
+        internal static WaitResult RunWait(WaitConditionInput condition, double timeoutInSeconds = 30,
+            double pollIntervalMs = 100, WaitOnMetInput onMet = null, bool returnHistory = false,
+            bool tolerateMissing = false, bool async = false)
         {
             var validationError = ValidateCondition(condition);
             if (validationError != null)
@@ -86,7 +99,7 @@ namespace Unity.Pipeline.Editor.Commands
             if (double.IsNaN(timeoutInSeconds))
                 throw new ArgumentException("timeout must be a number of seconds (0-600).");
             if (double.IsNaN(pollIntervalMs) || double.IsInfinity(pollIntervalMs))
-                throw new ArgumentException($"poll_interval_ms must be a finite number of milliseconds ({MinPollIntervalMs}-{MaxPollIntervalMs}).");
+                throw new ArgumentException($"poll-interval-ms must be a finite number of milliseconds ({MinPollIntervalMs}-{MaxPollIntervalMs}).");
 
             var requested = PipelineTimeout.FromSeconds(timeoutInSeconds);
             var timeout = async ? requested : PipelineTimeout.StopBefore(requested);
@@ -219,45 +232,93 @@ namespace Unity.Pipeline.Editor.Commands
         [CliGroupCommand(Group,
             "Get the status/result of an async wait started with " + CommandNames.JobWait + " (async=true).",
             MainThreadRequired = false,
-            Tags = new[] { "wait" })]
-        public static object WaitStatus(
-            [CliArg("wait_id", "The wait id returned by " + CommandNames.JobWait + " when async=true.", Required = true)]
+            Tags = new[] { "wait" },
+            Effect = CommandEffect.ReadOnly)]
+        internal static ExitCode WaitStatus(CommandContext cmd,
+            [CliArg("wait-id", "The wait id returned by " + CommandNames.JobWait + " when async=true.", Required = true)]
             string waitId = null)
         {
             if (string.IsNullOrEmpty(waitId))
-                throw new ArgumentException("wait_id is required.");
+            {
+                cmd.Log.Error("wait-id is required.");
+                return ExitCode.InvalidUsage;
+            }
 
-            if (!WaitRegistry.TryGet(waitId, out var job))
-                return new WaitResult
-                {
-                    WaitId = waitId,
-                    State = "not_found",
-                    Error = "No wait with that id (async waits do not survive domain reloads; completed waits are retained up to a bounded count and pruned oldest-first when a new wait is submitted)."
-                };
+            var result = FindWait(waitId);
+            if (result == null)
+            {
+                cmd.Log.Error($"No wait with id '{waitId}' (async waits do not survive domain reloads; completed waits are retained up to a bounded count and pruned oldest-first when a new wait is submitted).");
+                return ExitCode.NotFound;
+            }
 
-            return job.ToResult(includeWaitId: true);
+            return Report(cmd, result);
         }
+
+        /// <summary>A snapshot of the wait with <paramref name="waitId"/>, or null when there is none.</summary>
+        internal static WaitResult FindWait(string waitId) =>
+            WaitRegistry.TryGet(waitId, out var job) ? job.ToResult(includeWaitId: true) : null;
 
         [CliGroupCommand(Group,
             "Cancel an async wait started with " + CommandNames.JobWait + " (async=true).",
             MainThreadRequired = false,
-            Tags = new[] { "wait" })]
-        public static object WaitCancel(
-            [CliArg("wait_id", "The wait id to cancel.", Required = true)]
+            Tags = new[] { "wait" },
+            Effect = CommandEffect.Additive)]
+        internal static ExitCode WaitCancel(CommandContext cmd,
+            [CliArg("wait-id", "The wait id to cancel.", Required = true)]
             string waitId = null)
         {
             if (string.IsNullOrEmpty(waitId))
-                throw new ArgumentException("wait_id is required.");
+            {
+                cmd.Log.Error("wait-id is required.");
+                return ExitCode.InvalidUsage;
+            }
 
-            if (!WaitRegistry.Cancel(waitId, out var job))
-                return new WaitResult
-                {
-                    WaitId = waitId,
-                    State = "not_found",
-                    Error = "No wait with that id."
-                };
+            var result = CancelWait(waitId);
+            if (result == null)
+            {
+                cmd.Log.Error($"No wait with id '{waitId}'.");
+                return ExitCode.NotFound;
+            }
 
-            return job.ToResult(includeWaitId: true);
+            cmd.Result.Write(result);
+            return ExitCode.Success;
+        }
+
+        /// <summary>
+        /// Cancels the wait with <paramref name="waitId"/> and returns its state after the cancel (a
+        /// wait that had already resolved keeps its state), or null when there is no such wait.
+        /// </summary>
+        internal static WaitResult CancelWait(string waitId) =>
+            WaitRegistry.Cancel(waitId, out var job) ? job.ToResult(includeWaitId: true) : null;
+
+        /// <summary>
+        /// Writes a wait's state and returns the exit code it maps to: <c>met</c> and <c>pending</c>
+        /// succeed, <c>canceled</c> is <see cref="ExitCode.Cancelled"/>, and <c>timedOut</c>,
+        /// <c>interrupted</c> and <c>failed</c> fail with the reason logged.
+        /// </summary>
+        static ExitCode Report(CommandContext cmd, WaitResult result)
+        {
+            cmd.Result.Write(result);
+            if (!string.IsNullOrEmpty(result.Note))
+                cmd.Log.Warning(result.Note);
+            if (!string.IsNullOrEmpty(result.OnMetError))
+                cmd.Log.Warning(result.OnMetError);
+
+            switch (result.State)
+            {
+                case "timedOut":
+                    cmd.Log.Error($"Condition on '{result.Member}' was not met within the timeout ({result.ElapsedMs} ms, {result.FramesObserved} frame(s) observed).");
+                    return ExitCode.Failed;
+                case "interrupted":
+                case "failed":
+                    cmd.Log.Error(result.Error ?? $"Wait {result.State}.");
+                    return ExitCode.Failed;
+                case "canceled":
+                    cmd.Log.Info(result.Error ?? "Wait canceled.");
+                    return ExitCode.Cancelled;
+                default:
+                    return ExitCode.Success;
+            }
         }
 
         /// <summary>Validate the condition's shape up front so bad parameters fail fast as a 400 (not a wait result).</summary>
@@ -268,7 +329,7 @@ namespace Unity.Pipeline.Editor.Commands
             if (string.IsNullOrWhiteSpace(condition.Member))
                 return "condition.member is required.";
             if (condition.Target != null && !condition.Target.IsEmpty && !string.IsNullOrEmpty(condition.FindType))
-                return "condition.target and condition.findType are mutually exclusive — set one or the other " +
+                return "condition.target and condition.find-type are mutually exclusive — set one or the other " +
                     "(the evaluator would otherwise silently prefer target and observe the wrong object).";
 
             var op = string.IsNullOrEmpty(condition.Op) ? "equals" : condition.Op.Trim();
@@ -301,7 +362,7 @@ namespace Unity.Pipeline.Editor.Commands
         /// </summary>
         private static void RunOnMainThread(Action action, TimeSpan timeout)
         {
-            var context = CommandContext.Current;
+            var context = CommandExecutionContext.Current;
             if (context == null)
             {
                 // Direct in-process invocation (unit tests) on the test's main thread.
@@ -360,28 +421,32 @@ namespace Unity.Pipeline.Editor.Commands
             var view = (capture.View ?? "game").Trim().ToLowerInvariant();
             if (view != "game" && view != "scene")
                 throw new ArgumentException(
-                    $"Unknown view '{capture.View}' for on_met.capture. Use 'game' or 'scene'.");
+                    $"Unknown view '{capture.View}' for on-met.capture. Use 'game' or 'scene'.");
             var width = capture.Width <= 0 ? 1280 : capture.Width;
             var height = capture.Height <= 0 ? 720 : capture.Height;
             var source = string.IsNullOrWhiteSpace(capture.Source) ? "camera" : capture.Source.Trim().ToLowerInvariant();
             if (source != "camera" && source != "screen")
                 throw new ArgumentException(
-                    $"Unknown source '{capture.Source}' for on_met.capture. Use 'camera' or 'screen'.");
+                    $"Unknown source '{capture.Source}' for on-met.capture. Use 'camera' or 'screen'.");
 
             CaptureResult result = view == "scene"
-                ? CaptureCommands.SceneView(width, height, capture.SavePath, capture.IncludeImage, 0)
-                : CaptureCommands.GameView(width, height, null, capture.SavePath, capture.IncludeImage, 0, source);
+                ? CaptureCommands.CaptureSceneView(width, height, capture.SavePath, capture.IncludeImage, 0)
+                : CaptureCommands.CaptureGameView(width, height, null, capture.SavePath, capture.IncludeImage, 0, source);
 
-            return new WaitCaptureResult
-            {
-                SavedPath = result.SavedPath,
-                Base64 = result.Base64,
-                Bytes = result.Bytes,
-                Source = result.Source,
-                Width = result.Width,
-                Height = result.Height
-            };
+            return ToWaitCaptureResult(result);
         }
+
+        /// <summary>The capture command's result, as on-met.capture reports it.</summary>
+        internal static WaitCaptureResult ToWaitCaptureResult(CaptureResult result) => new WaitCaptureResult
+        {
+            SavedPath = result.SavedPath,
+            Base64 = result.Base64,
+            Bytes = result.Bytes,
+            Source = result.Source,
+            Width = result.Width,
+            Height = result.Height,
+            Message = result.Message
+        };
 
         private static double Clamp(double value, double min, double max)
         {
@@ -394,13 +459,13 @@ namespace Unity.Pipeline.Editor.Commands
     /// <summary>The condition <c>wait_for</c> polls: which member to read, on which object, and how to compare it.</summary>
     class WaitConditionInput : IStructuredCommandInput
     {
-        [CliArg("member", "Dotted member path. With no target/findType it is a fully-qualified static path (e.g. \"UnityEditor.EditorApplication.isPlaying\"); with target/findType it walks instance members (e.g. \"State\" or \"Health.CurrentHealth\"). Read-only members only.", Required = true)]
+        [CliArg("member", "Dotted member path. With no target/find-type it is a fully-qualified static path (e.g. \"UnityEditor.EditorApplication.isPlaying\"); with target/find-type it walks instance members (e.g. \"State\" or \"Health.CurrentHealth\"). Read-only members only.", Required = true)]
         public string Member { get; set; }
 
-        [CliArg("target", "Object handle (instanceId / hierarchyPath / guid / path / globalId) to read instance members from. Omit for a static member path or to use findType.")]
+        [CliArg("target", "Object handle (instanceId / hierarchyPath / guid / path / globalId) to read instance members from. Omit for a static member path or to use find-type.")]
         public ObjectRef Target { get; set; }
 
-        [CliArg("findType", "Fully-qualified UnityEngine.Object type name; the member walks from its first loaded instance. Alternative to target.")]
+        [CliArg("find-type", "Fully-qualified UnityEngine.Object type name; the member walks from its first loaded instance. Alternative to target.")]
         public string FindType { get; set; }
 
         [CliArg("op", "Comparison: equals (default) | notEquals | greaterThan | lessThan | contains (strings) | changed (met on first change from the initially observed value; needs no value). changed is for value-like members (primitives/enums/strings); content mutations inside a reference-typed member are not detected.")]
@@ -420,16 +485,16 @@ namespace Unity.Pipeline.Editor.Commands
         public bool Pause { get; set; }
     }
 
-    /// <summary>Capture options for <c>on_met.capture</c> (mirrors the capture commands' parameters).</summary>
+    /// <summary>Capture options for <c>on-met.capture</c> (mirrors the capture commands' parameters).</summary>
     class WaitCaptureInput : IStructuredCommandInput
     {
         [CliArg("view", "Which view to capture: game (default) or scene.")]
         public string View { get; set; } = "game";
 
-        [CliArg("source", "Game view only: 'camera' (default) renders a camera and misses Screen Space - Overlay UI; 'screen' captures the composited game view incl. overlay canvases (HUDs), Play Mode only.")]
+        [CliArg("source", "Game view only: 'camera' (default) renders a camera, with Screen Space - Overlay UI drawn on top on URP/HDRP; 'screen' captures what the Game window shows incl. overlay canvases (HUDs), opening a Game view when none is showing.")]
         public string Source { get; set; }
 
-        [CliArg("save_path", "Project-relative path to write the PNG (e.g. Screenshots/victory.png).")]
+        [CliArg("output-path", "Path to write the PNG: absolute, or relative to the project root (e.g. Screenshots/victory.png).")]
         public string SavePath { get; set; }
 
         [CliArg("width", "Output width in px (default 1280).")]
@@ -438,7 +503,7 @@ namespace Unity.Pipeline.Editor.Commands
         [CliArg("height", "Output height in px (default 720).")]
         public int Height { get; set; } = 720;
 
-        [CliArg("include_image", "Also return the PNG inline as base64 (default false: path-only when save_path is set).")]
+        [CliArg("include-image", "Also return the PNG inline as base64 (default false: path-only when output-path is set).")]
         public bool IncludeImage { get; set; }
     }
 
@@ -450,7 +515,7 @@ namespace Unity.Pipeline.Editor.Commands
         [JsonProperty("waitId", NullValueHandling = NullValueHandling.Ignore)]
         public string WaitId { get; set; }
 
-        /// <summary>pending | met | timedOut | interrupted | canceled | failed | not_found.</summary>
+        /// <summary>pending | met | timedOut | interrupted | canceled | failed.</summary>
         [JsonProperty("state")]
         public string State { get; set; }
 
@@ -486,12 +551,12 @@ namespace Unity.Pipeline.Editor.Commands
         [JsonProperty("error", NullValueHandling = NullValueHandling.Ignore)]
         public string Error { get; set; }
 
-        /// <summary>Set when the condition HELD but the on_met follow-up (capture/pause) threw —
+        /// <summary>Set when the condition HELD but the on-met follow-up (capture/pause) threw —
         /// the wait is still met; check this before trusting <c>capture</c>.</summary>
         [JsonProperty("onMetError", NullValueHandling = NullValueHandling.Ignore)]
         public string OnMetError { get; set; }
 
-        /// <summary>Non-fatal resolution note (e.g. an ambiguous findType match bound deterministically).</summary>
+        /// <summary>Non-fatal resolution note (e.g. an ambiguous find-type match bound deterministically).</summary>
         [JsonProperty("note", NullValueHandling = NullValueHandling.Ignore)]
         public string Note { get; set; }
 
@@ -502,7 +567,7 @@ namespace Unity.Pipeline.Editor.Commands
         public List<WaitHistorySample> History { get; set; }
     }
 
-    /// <summary>The PNG written / rendered by an <c>on_met.capture</c>.</summary>
+    /// <summary>The PNG written / rendered by an <c>on-met.capture</c>.</summary>
     [Serializable]
     class WaitCaptureResult
     {
@@ -523,9 +588,13 @@ namespace Unity.Pipeline.Editor.Commands
 
         [JsonProperty("height")]
         public int Height { get; set; }
+
+        /// <summary>The capture's message (see <see cref="CaptureResult.Message"/>); empty when there is nothing to say.</summary>
+        [JsonProperty("message")]
+        public string Message { get; set; } = "";
     }
 
-    /// <summary>One observed sample (value + elapsed time) recorded when return_history is set.</summary>
+    /// <summary>One observed sample (value + elapsed time) recorded when return-history is set.</summary>
     [Serializable]
     class WaitHistorySample
     {

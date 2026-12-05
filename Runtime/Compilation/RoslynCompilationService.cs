@@ -59,7 +59,10 @@ namespace Unity.Pipeline.Compilation
                 // symbols (e.g. run_script's `defines`) win; otherwise the project's define set
                 // applies so the source's #if regions match the running assemblies.
                 var emitDebug = request.EmitDebugInformation || request.EmbedDebugInformation;
+                var isScript = request.ScriptUsings != null;
                 var parseOptions = ProjectParseOptions(request.PreprocessorSymbols);
+                if (isScript)
+                    parseOptions = parseOptions.WithKind(SourceCodeKind.Script);
                 var syntaxTree = emitDebug
                     ? CSharpSyntaxTree.ParseText(
                         SourceText.From(request.SourceCode, Encoding.UTF8),
@@ -86,15 +89,23 @@ namespace Unity.Pipeline.Compilation
                 if (request.AllowNonPublicMemberAccess)
                     options = WithIgnoreAccessibility(options.WithMetadataImportOptions(MetadataImportOptions.All));
 
-                var compilation = CSharpCompilation.Create(
-                    request.AssemblyName,
-                    new[] { syntaxTree },
-                    references,
-                    options);
+                var compilation = isScript
+                    ? CSharpCompilation.CreateScriptCompilation(
+                        request.AssemblyName,
+                        syntaxTree,
+                        references,
+                        options.WithUsings(request.ScriptUsings),
+                        returnType: typeof(object))
+                    : CSharpCompilation.Create(
+                        request.AssemblyName,
+                        new[] { syntaxTree },
+                        references,
+                        options);
 
                 // Get diagnostics
                 var diagnostics = compilation.GetDiagnostics();
                 var diagnosticInfos = ConvertDiagnostics(diagnostics, request.LineNumberOffset);
+                Func<IReadOnlyList<string>> listUnityApis = () => UnityApiCollector.Collect(compilation, syntaxTree);
 
                 // Check for compilation errors
                 var errors = diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
@@ -103,7 +114,8 @@ namespace Unity.Pipeline.Compilation
                     return new CompilationResult
                     {
                         Success = false,
-                        Diagnostics = diagnosticInfos
+                        Diagnostics = diagnosticInfos,
+                        ListUnityApis = listUnityApis
                     };
                 }
 
@@ -146,13 +158,14 @@ namespace Unity.Pipeline.Compilation
                         return new CompilationResult
                         {
                             Success = false,
-                            Diagnostics = diagnosticInfos.Concat(emitDiagnostics).ToList()
+                            Diagnostics = diagnosticInfos.Concat(emitDiagnostics).ToList(),
+                            ListUnityApis = listUnityApis
                         };
                     }
 
                     // Load assembly from memory. When symbols are present, load them alongside the
                     // assembly so an attached debugger can bind breakpoints into the emitted code.
-                    // SkipLoad = emit-only (run_script's dry_run, and the interpreter path — see
+                    // SkipLoad = emit-only (run_script's dry-run, and the interpreter path — see
                     // the property doc).
                     var assemblyBytes = peStream.ToArray();
                     Assembly assembly = null;
@@ -163,13 +176,23 @@ namespace Unity.Pipeline.Compilation
                             : PipelineUtils.LoadFromBytes(assemblyBytes);
                     }
 
+                    MethodInfo scriptEntryPoint = null;
+                    if (isScript && assembly != null)
+                    {
+                        var entryPoint = compilation.GetEntryPoint(default);
+                        scriptEntryPoint = assembly.GetType(entryPoint.ContainingType.MetadataName)?.GetMethod(
+                            entryPoint.MetadataName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    }
+
                     return new CompilationResult
                     {
                         Success = true,
                         Assembly = assembly,
                         AssemblyBytes = assemblyBytes,
                         PdbBytes = pdbBytes,
-                        Diagnostics = diagnosticInfos
+                        Diagnostics = diagnosticInfos,
+                        ScriptEntryPoint = scriptEntryPoint,
+                        ListUnityApis = listUnityApis
                     };
                 }
             }
@@ -367,6 +390,8 @@ namespace Unity.Pipeline.Compilation
                 var rawLine = location.StartLinePosition.Line;
                 if (text != null && rawLine >= 0 && rawLine < text.Lines.Count)
                     info.Source = text.Lines[rawLine].ToString().Trim();
+                if (text != null && diagnostic.Location.IsInSource && diagnostic.Location.SourceSpan.End <= text.Length)
+                    info.SpanText = text.ToString(diagnostic.Location.SourceSpan);
 
                 result.Add(info);
             }
@@ -467,7 +492,7 @@ namespace Unity.Pipeline.Compilation
     /// <summary>
     /// Request for Roslyn compilation with customizable options.
     /// </summary>
-    public class CompilationRequest
+    internal class CompilationRequest
     {
         /// <summary>
         /// Source code to compile.
@@ -526,7 +551,7 @@ namespace Unity.Pipeline.Compilation
         /// When true, compile and collect diagnostics but do NOT load the emitted assembly into
         /// the domain: <see cref="CompilationResult.Assembly"/> stays null;
         /// <see cref="CompilationResult.AssemblyBytes"/> is still returned. Two callers need this:
-        /// compile-only paths such as <c>run_script</c>'s <c>dry_run</c> (in-memory assemblies are
+        /// compile-only paths such as <c>run_script</c>'s <c>dry-run</c> (in-memory assemblies are
         /// not unloadable under Mono, so loading would leak one per compile), and the IL2CPP-safe
         /// interpreter path, which runs the raw bytes directly — <c>Assembly.Load</c> is
         /// unavailable under IL2CPP. Default false — existing callers keep the load behavior.
@@ -541,12 +566,20 @@ namespace Unity.Pipeline.Compilation
         /// so the access would compile and then throw at first dispatch. Off by default.
         /// </summary>
         internal bool AllowNonPublicMemberAccess { get; set; }
+
+        /// <summary>
+        /// When non-null, the source compiles as a C# script (top-level statements, declarations,
+        /// using directives and await) with these namespaces imported, and the loaded result exposes
+        /// <see cref="CompilationResult.ScriptEntryPoint"/>. Null compiles a regular library.
+        /// </summary>
+        internal string[] ScriptUsings { get; set; }
+
     }
 
     /// <summary>
     /// Result from Roslyn compilation.
     /// </summary>
-    public class CompilationResult
+    internal class CompilationResult
     {
         /// <summary>
         /// Whether compilation was successful.
@@ -574,5 +607,18 @@ namespace Unity.Pipeline.Compilation
         /// Compilation diagnostics (errors, warnings, info).
         /// </summary>
         public List<DiagnosticInfo> Diagnostics { get; set; } = new List<DiagnosticInfo>();
+
+        /// <summary>
+        /// The loaded script's factory, for a <see cref="CompilationRequest.ScriptUsings"/> compile:
+        /// invoke it with a two-slot <c>object[]</c> submission array to run the script and get its
+        /// <c>Task&lt;object&gt;</c>. Null for library compiles and when nothing was loaded.
+        /// </summary>
+        internal MethodInfo ScriptEntryPoint { get; set; }
+
+        /// <summary>
+        /// Lists the Unity members the source resolves to. Binding every name is costly, so it runs
+        /// only when called. Null when the compile failed before binding.
+        /// </summary>
+        internal Func<IReadOnlyList<string>> ListUnityApis { get; set; }
     }
 }

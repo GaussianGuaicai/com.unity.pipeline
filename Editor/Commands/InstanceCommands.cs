@@ -15,27 +15,27 @@ namespace Unity.Pipeline.Editor.Commands
         [CliGroupCommand(Group,
             "List running Editor instances reachable over Pipeline (this Editor + its MPPM virtual player clones). Connect to one with 'unity command --project-path <its projectPath>'.",
             MainThreadRequired = false,
-            Tags = new[] { "editor/instances" })]
-        public static object ListInstances()
+            Tags = new[] { "editor/instances" },
+            Effect = CommandEffect.ReadOnly)]
+        internal static ExitCode ListInstances(CommandContext cmd)
         {
-            var live = ReadLiveInstances(ProjectRoot());
-            return new
+            var live = ReadLiveInstances(ProjectRoot())
+                .OrderBy(d => d.Role == MppmInstanceInfo.RoleMain ? 0 : 1)
+                .ThenBy(d => d.Port);
+            foreach (var d in live)
             {
-                count = live.Count,
-                instances = live
-                    .OrderBy(d => d.Role == MppmInstanceInfo.RoleMain ? 0 : 1)
-                    .ThenBy(d => d.Port)
-                    .Select(d => new
-                    {
-                        name = d.InstanceName,
-                        role = d.Role,
-                        port = d.Port,
-                        pid = d.Pid,
-                        vpId = d.VpId,
-                        projectPath = d.ProjectPath
-                    })
-                    .ToList()
-            };
+                cmd.Result.WriteRecord(new
+                {
+                    name = d.InstanceName,
+                    role = d.Role,
+                    port = d.Port,
+                    endpoints = d.Endpoints,
+                    pid = d.Pid,
+                    vpId = d.VpId,
+                    projectPath = d.ProjectPath
+                });
+            }
+            return ExitCode.Success;
         }
 
         internal static List<EditorInstanceDescriptor> LiveInstances()
@@ -51,9 +51,22 @@ namespace Unity.Pipeline.Editor.Commands
         private static List<EditorInstanceDescriptor> ReadLiveInstances(string mainProjectPath)
         {
             return EditorInstanceDescriptor.DiscoverAll(mainProjectPath)
-                .Where(d => d != null && d.Port > 0 && IsWriterAlive(d))
+                .Where(d => d != null && IsReachable(d) && IsWriterAlive(d))
                 .ToList();
         }
+
+        // An Editor with HTTP turned off publishes port 0 but still advertises its pipeline endpoint.
+        // The legacy port covers descriptors written before endpoints existed.
+        internal static bool IsReachable(EditorInstanceDescriptor descriptor)
+        {
+            if (descriptor.Port > 0)
+                return true;
+
+            return descriptor.Endpoints != null && descriptor.Endpoints.Any(e =>
+                e != null && e.TryGetValue("type", out var type) && s_SupportedEndpointTypes.Contains(type));
+        }
+
+        static readonly string[] s_SupportedEndpointTypes = { "http", PipelineProtocolTransport.ConnectionType };
 
         internal static bool IsWriterAlive(EditorInstanceDescriptor descriptor)
         {

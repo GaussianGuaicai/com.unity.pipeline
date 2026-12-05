@@ -1,5 +1,7 @@
 using System.IO;
+using Unity.Pipeline.Editor.Previews;
 using UnityEditor;
+using UnityEditor.Build.Profile;
 using UnityEngine;
 
 namespace Unity.Pipeline.Editor
@@ -104,6 +106,7 @@ namespace Unity.Pipeline.Editor
             }
 
             DrawMethodReloadWatchSection();
+            DrawScenePreviewSection();
             // Live status is kept current by ThrottledStatusRepaint — never Repaint() from here.
         }
 
@@ -119,7 +122,7 @@ namespace Unity.Pipeline.Editor
             EditorGUILayout.HelpBox(
                 "This asset no longer configures anything.\n\n" +
                 "The Pipeline editor server now reads its settings from Project Settings > " +
-                "Pipeline > Editor, stored under ProjectSettings/ so they no longer ship inside " +
+                "Pipeline > Editor, stored under UserSettings/ so they no longer ship inside " +
                 "your build. Nothing reads this asset, and editing it would have no effect — it is " +
                 "safe to delete.",
                 MessageType.Warning);
@@ -144,7 +147,7 @@ namespace Unity.Pipeline.Editor
                         "Replace", "Cancel"))
                 {
                     config.Save();
-                    Debug.Log($"Pipeline: copied this asset's editor settings into ProjectSettings/. " +
+                    Debug.Log($"Pipeline: copied this asset's editor settings into UserSettings/. " +
                         $"'{AssetDatabase.GetAssetPath(config)}' can now be deleted.");
                     SettingsService.OpenProjectSettings(EditorPipelineSettingsProvider.SettingsPath);
                 }
@@ -179,12 +182,15 @@ namespace Unity.Pipeline.Editor
         {
             serializedObject.Update();
 
+            DrawHttpServiceSection();
+
             var property = serializedObject.GetIterator();
             bool enterChildren = true;
             while (property.NextVisible(enterChildren))
             {
                 enterChildren = false;
-                if (property.propertyPath == "m_Script" || property.propertyPath == "m_RunInBackgroundInPlayMode")
+                if (property.propertyPath == "m_Script" || property.propertyPath == "m_RunInBackgroundInPlayMode"
+                    || System.Array.IndexOf(HttpServiceFields, property.propertyPath) >= 0)
                     continue;
                 EditorGUILayout.PropertyField(property, true);
             }
@@ -205,6 +211,47 @@ namespace Unity.Pipeline.Editor
             // Unity files an undo record for a non-persistent object under the active scene.
             serializedObject.ApplyModifiedPropertiesWithoutUndo();
         }
+
+        /// <summary>
+        /// The "HTTP Service" foldout: whether the HTTP API is served, plus every setting that only
+        /// affects it. Fold state is per session, like Unity's own Project Settings foldouts.
+        /// </summary>
+        private void DrawHttpServiceSection()
+        {
+            bool expanded = EditorGUILayout.Foldout(SessionState.GetBool(HttpServiceFoldoutKey, true),
+                "HTTP Service", toggleOnLabelClick: true);
+            SessionState.SetBool(HttpServiceFoldoutKey, expanded);
+            if (!expanded)
+                return;
+
+            using (new EditorGUI.IndentLevelScope())
+            {
+                var enabled = serializedObject.FindProperty("m_HttpEnabled");
+                EditorGUILayout.PropertyField(enabled, new GUIContent("Enable", enabled.tooltip));
+                using (new EditorGUI.DisabledScope(!enabled.boolValue))
+                {
+                    // Skip m_HttpEnabled, drawn above with its own label.
+                    for (int i = 1; i < HttpServiceFields.Length; i++)
+                        EditorGUILayout.PropertyField(serializedObject.FindProperty(HttpServiceFields[i]));
+                }
+            }
+        }
+
+        private const string HttpServiceFoldoutKey = "Unity.Pipeline.EditorSettings.HttpServiceFoldout";
+
+        /// <summary>
+        /// The fields drawn in the "HTTP Service" foldout, in display order, and left out of the
+        /// generic field loop. m_HttpEnabled must stay first.
+        /// </summary>
+        private static readonly string[] HttpServiceFields =
+        {
+            "m_HttpEnabled",
+            "m_Port",
+            "m_AllowBrowserClients",
+            "m_WatchdogEnabled",
+            "m_WatchdogIntervalSeconds",
+            "m_LogRequestsResponses",
+        };
 
         /// <summary>
         /// Watch the project's Assets folder and re-apply affected [MethodReload] methods on every save,
@@ -290,6 +337,64 @@ namespace Unity.Pipeline.Editor
                             : "none yet");
                 }
             }
+        }
+
+        /// <summary>
+        /// The Scene Preview settings asset: the build profile previews are built against and the
+        /// assemblies a preview may contain. Imports depend on the asset, so changing it rebuilds previews
+        /// already produced.
+        /// </summary>
+        private void DrawScenePreviewSection()
+        {
+            EditorGUILayout.Space();
+            EditorGUILayout.LabelField("Scene Preview", EditorStyles.boldLabel);
+
+            var profilePath = ScenePreviewSettings.ConfiguredBuildProfilePath;
+            var profile = string.IsNullOrEmpty(profilePath) ? null : AssetDatabase.LoadAssetAtPath<BuildProfile>(profilePath);
+
+            EditorGUI.BeginChangeCheck();
+            var picked = (BuildProfile)EditorGUILayout.ObjectField(
+                new GUIContent("Preview Build Profile",
+                    "The build profile the preview player is built from. Its scenes decide the lighting and fog " +
+                    "modes previews are stripped for. Empty: the active build profile."),
+                profile, typeof(BuildProfile), false);
+            if (EditorGUI.EndChangeCheck())
+                ScenePreviewSettings.SetBuildProfilePath(picked != null ? AssetDatabase.GetAssetPath(picked) : string.Empty);
+
+            if (profile == null)
+                EditorGUILayout.HelpBox("Not set: previews are built against the active build profile.", MessageType.Info);
+            else if (!ScenePreviewSettings.HasScriptingDefine(profile))
+            {
+                EditorGUILayout.HelpBox($"The preview build profile does not define {ScenePreviewSettings.ScriptingDefine}, " +
+                    "so its players cannot load previews and its builds fail.", MessageType.Warning);
+                if (GUILayout.Button($"Add {ScenePreviewSettings.ScriptingDefine} to the Profile"))
+                {
+                    ScenePreviewSettings.AddScriptingDefine(profile);
+                    AssetDatabase.SaveAssetIfDirty(profile);
+                }
+            }
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button(new GUIContent("Create Preview Build Profile",
+                        "Create a build profile for the active platform whose only scene is the open scene.")))
+                {
+                    var created = PreviewBuildProfileSetup.CreateForActiveScene();
+                    if (!string.IsNullOrEmpty(created))
+                        ScenePreviewSettings.SetBuildProfilePath(created);
+                }
+
+                if (GUILayout.Button(new GUIContent("Generate Preview Assemblies",
+                        "List the engine and render pipeline assemblies a preview may contain, so the preview " +
+                        "player keeps them and previews never reference a type it stripped.")))
+                    PreviewLinkXml.Generate();
+            }
+
+            var assemblyCount = ScenePreviewSettings.PreservedAssemblies.Count;
+            using (new EditorGUI.DisabledScope(true))
+                EditorGUILayout.LabelField("Settings Asset", File.Exists(ScenePreviewSettings.AssetPath)
+                    ? $"{ScenePreviewSettings.AssetPath} ({(assemblyCount > 0 ? $"{assemblyCount} preview assemblies" : "no preview assemblies: no filtering")})"
+                    : "not created");
         }
 
         private static string Ago(System.DateTime? utc)

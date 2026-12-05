@@ -15,11 +15,11 @@ namespace Unity.Pipeline.Editor.Commands
     /// Thrown when a wait condition cannot be resolved or evaluated (bad member path, unresolved
     /// target, unreadable member, un-coercible operand). Distinct from a timeout: the wait reports
     /// these as a <c>failed</c> result with this message, never as a spurious <c>timedOut</c>
-    /// (unless <c>tolerate_missing</c> is set, in which case resolution failures are retried as
+    /// (unless <c>tolerate-missing</c> is set, in which case resolution failures are retried as
     /// condition-not-met until the wait's own budget expires) — UNLESS <see cref="IsPermanent"/> is
     /// set, for a failure no amount of retrying can ever resolve (a malformed member path, a
     /// findType naming a non-<see cref="UnityEngine.Object"/> type, a member that does not exist on
-    /// the resolved type): those fail fast even under tolerate_missing, whose contract is "does not
+    /// the resolved type): those fail fast even under tolerate-missing, whose contract is "does not
     /// exist YET", not "will never exist".
     /// </summary>
     internal sealed class WaitEvaluationException : Exception
@@ -36,7 +36,7 @@ namespace Unity.Pipeline.Editor.Commands
     /// Cached resolution state for one wait's condition. The expensive part of member resolution —
     /// <see cref="WaitConditionEvaluator.ResolveType"/>'s whole-appdomain type scan — is cached here
     /// instead of running once per poll: a successful scan never repeats, and a failed one is only
-    /// retried after the loaded-assembly set changes (relevant to <c>tolerate_missing</c> waits on
+    /// retried after the loaded-assembly set changes (relevant to <c>tolerate-missing</c> waits on
     /// not-yet-loadable paths). A <c>findType</c> instance binds once and re-scans
     /// only when the bound instance is destroyed; an explicit <c>target</c> handle is re-resolved
     /// every poll, because it can legitimately change mid-wait. Member lookups are
@@ -79,7 +79,7 @@ namespace Unity.Pipeline.Editor.Commands
         /// resolvable). A failed scan is only re-attempted once this changes: within a wait's
         /// lifetime (waits don't survive domain reloads) the only way an unresolvable name becomes
         /// resolvable is a newly loaded assembly (e.g. <c>run_script</c>/<c>eval</c> loading one).
-        /// Without this, a <c>tolerate_missing</c> wait on a never-resolving path would repeat the
+        /// Without this, a <c>tolerate-missing</c> wait on a never-resolving path would repeat the
         /// whole-appdomain scan every poll. Null means "never scanned" — distinct from any signature
         /// value, including a coincidental 0 — so the very first call always rescans.
         /// </summary>
@@ -190,7 +190,7 @@ namespace Unity.Pipeline.Editor.Commands
                         plan.TypeNote = typeNote;
                 }
                 if (type == null)
-                    throw new WaitEvaluationException($"Unknown findType '{condition.FindType}'.");
+                    throw new WaitEvaluationException($"Unknown find-type '{condition.FindType}'.");
                 if (plan.BoundInstance is Object boundInstance && boundInstance)
                 {
                     // Bound once, reused until destroyed: re-scanning every loaded object on every
@@ -217,9 +217,9 @@ namespace Unity.Pipeline.Editor.Commands
                 // leaving at least one trailing member segment. Resolved once, then cached.
                 if (segments.Length < 2)
                     // A property of the input STRING, not of anything that could load later —
-                    // permanent regardless of tolerate_missing.
+                    // permanent regardless of tolerate-missing.
                     throw new WaitEvaluationException(
-                        $"Static member path '{path}' must be 'Type.Member'; supply 'target' or 'findType' for instance members.",
+                        $"Static member path '{path}' must be 'Type.Member'; supply 'target' or 'find-type' for instance members.",
                         isPermanent: true);
 
                 if (plan.StaticType == null && ShouldRescan(plan))
@@ -240,7 +240,7 @@ namespace Unity.Pipeline.Editor.Commands
 
                 if (plan.StaticType == null)
                     throw new WaitEvaluationException(
-                        $"Could not resolve a type from static path '{path}'. Supply 'target' or 'findType' for instance members.");
+                        $"Could not resolve a type from static path '{path}'. Supply 'target' or 'find-type' for instance members.");
 
                 staticType = plan.StaticType;
                 current = null;
@@ -278,7 +278,7 @@ namespace Unity.Pipeline.Editor.Commands
                 // pick), not a fixed property of the wait's target the way `target`/static paths
                 // are — a sibling instance of a different subtype (already alive, or not yet
                 // spawned) might have this member even though the one we happened to bind doesn't.
-                // Failing fast here would defeat tolerate_missing's "wait for the right kind of
+                // Failing fast here would defeat tolerate-missing's "wait for the right kind of
                 // spawned object" story; retrying until timeout is the honest answer instead.
                 var ambiguousCandidate = isFindTypeInstance && i == start;
                 if (!TryReadMember(plan, i, lookup, segment, isStatic, value, out var next, out var nextType, out var readError))
@@ -493,9 +493,9 @@ namespace Unity.Pipeline.Editor.Commands
             note = null;
             if (!typeof(Object).IsAssignableFrom(type))
                 // A property of the resolved TYPE, not of whether an instance exists yet —
-                // permanent regardless of tolerate_missing.
+                // permanent regardless of tolerate-missing.
                 throw new WaitEvaluationException(
-                    $"findType '{type.FullName}' is not a UnityEngine.Object type; use a static member path or a 'target' handle.",
+                    $"find-type '{type.FullName}' is not a UnityEngine.Object type; use a static member path or a 'target' handle.",
                     isPermanent: true);
 
             var all = Resources.FindObjectsOfTypeAll(type);
@@ -524,7 +524,7 @@ namespace Unity.Pipeline.Editor.Commands
             // Version-stable ids: GetInstanceID() is obsolete-as-error from 6000.4.
             var chosen = pool.OrderBy(o => PipelineUtils.GetObjectId(o).RawValue).First();
             if (pool.Count > 1)
-                note = $"findType '{type.FullName}' matched {pool.Count} live instances; bound to instanceId {PipelineUtils.GetObjectId(chosen).RawValue} (lowest). Use 'target' to select one explicitly.";
+                note = $"find-type '{type.FullName}' matched {pool.Count} live instances; bound to instanceId {PipelineUtils.GetObjectId(chosen).RawValue} (lowest). Use 'target' to select one explicitly.";
             return chosen;
         }
 

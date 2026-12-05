@@ -19,5 +19,49 @@ namespace Unity.Pipeline.Editor.Commands
         public string State;
         public string VpId;
     }
+
+    // create_scenario never activates the scenario it writes, so it says so (its result's 'active')
+    // and logs the next command.
+    internal static class ScenarioCreateNotes
+    {
+        public const string DescriptionSuffix =
+            " Does not make the new scenario active: run editor.playmode set_active_scenario --path <path> next, " +
+            "before add_player or remove_player without --path, or start_scenario. It logs the exact command at --log-level info.";
+
+        public static string NotActive(string path) =>
+            "The new scenario is not active yet. editor.playmode add_player and remove_player without --path, and start_scenario, " +
+            $"act on the active scenario. Activate this one with: editor.playmode set_active_scenario --path {QuotePath(path)}";
+
+        // Quotes a path so the suggested command tokenizes back to the same path, both through
+        // CommandLineTokenizer and when pasted into a POSIX shell. A path of only plain characters
+        // stays bare; anything else is double-quoted with \, ", $ and ` escaped, which both read
+        // as the literal character.
+        internal static string QuotePath(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return "\"\"";
+
+            var plain = true;
+            foreach (var c in path)
+            {
+                if (!(char.IsLetterOrDigit(c) || c == '/' || c == '.' || c == '_' || c == '-'))
+                {
+                    plain = false;
+                    break;
+                }
+            }
+            if (plain)
+                return path;
+
+            var quoted = new System.Text.StringBuilder(path.Length + 2).Append('"');
+            foreach (var c in path)
+            {
+                if (c == '\\' || c == '"' || c == '$' || c == '`')
+                    quoted.Append('\\');
+                quoted.Append(c);
+            }
+            return quoted.Append('"').ToString();
+        }
+    }
 }
 #endif
