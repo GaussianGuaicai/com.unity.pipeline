@@ -1,7 +1,11 @@
 using System.IO;
+#if UNITY_6000_0_OR_NEWER
 using Unity.Pipeline.Editor.Previews;
+#endif
 using UnityEditor;
+#if UNITY_6000_0_OR_NEWER
 using UnityEditor.Build.Profile;
+#endif
 using UnityEngine;
 
 namespace Unity.Pipeline.Editor
@@ -106,7 +110,9 @@ namespace Unity.Pipeline.Editor
             }
 
             DrawMethodReloadWatchSection();
+#if UNITY_6000_0_OR_NEWER
             DrawScenePreviewSection();
+#endif
             // Live status is kept current by ThrottledStatusRepaint — never Repaint() from here.
         }
 
@@ -339,6 +345,7 @@ namespace Unity.Pipeline.Editor
             }
         }
 
+#if UNITY_6000_0_OR_NEWER
         /// <summary>
         /// The Scene Preview settings asset: the build profile previews are built against and the
         /// assemblies a preview may contain. Imports depend on the asset, so changing it rebuilds previews
@@ -396,6 +403,7 @@ namespace Unity.Pipeline.Editor
                     ? $"{ScenePreviewSettings.AssetPath} ({(assemblyCount > 0 ? $"{assemblyCount} preview assemblies" : "no preview assemblies: no filtering")})"
                     : "not created");
         }
+#endif
 
         private static string Ago(System.DateTime? utc)
         {

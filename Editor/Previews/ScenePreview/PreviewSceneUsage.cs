@@ -1,3 +1,4 @@
+#if UNITY_6000_0_OR_NEWER
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -211,3 +212,4 @@ namespace Unity.Pipeline.Editor.Previews
         }
     }
 }
+#endif

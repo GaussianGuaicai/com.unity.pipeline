@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Unity.Pipeline.Commands;
@@ -43,7 +44,18 @@ namespace Unity.Pipeline.Editor.Testing
             $"{CommandNames.TestRun} --mode editor --async-tests true, then poll {CommandNames.TestStatus} for the results.";
 
         /// <summary>Stops a Test Framework run by id. Tests replace it to see which run is stopped.</summary>
-        internal static Func<string, bool> s_CancelTestRun = TestRunnerApi.CancelTestRun;
+        internal static Func<string, bool> s_CancelTestRun = CancelTestRunCompat;
+
+        private static bool CancelTestRunCompat(string runId)
+        {
+            var cancelMethod = typeof(TestRunnerApi).GetMethod(
+                "CancelTestRun",
+                BindingFlags.Public | BindingFlags.Static,
+                null,
+                new[] { typeof(string) },
+                null);
+            return cancelMethod != null && (bool)cancelMethod.Invoke(null, new object[] { runId });
+        }
 
         /// <summary>
         /// Execute tests with the given parameters
@@ -657,7 +669,7 @@ namespace Unity.Pipeline.Editor.Testing
         {
             if (collector != null)
             {
-                try { TestRunnerApi.UnregisterTestCallback(collector); }
+                try { UnregisterTestCallbackCompat(collector); }
                 catch (Exception ex)
                 {
                     Debug.LogWarning($"[PipelineTestRunner] Could not unregister collector: {ex.Message}");
@@ -667,6 +679,31 @@ namespace Unity.Pipeline.Editor.Testing
             if (ReferenceEquals(m_ActiveCollector, collector))
             {
                 m_ActiveCollector = null;
+            }
+        }
+
+        private static void UnregisterTestCallbackCompat(ICallbacks collector)
+        {
+            var staticUnregister = typeof(TestRunnerApi).GetMethod(
+                "UnregisterTestCallback",
+                BindingFlags.Public | BindingFlags.Static,
+                null,
+                new[] { typeof(ICallbacks) },
+                null);
+            if (staticUnregister != null)
+            {
+                staticUnregister.Invoke(null, new object[] { collector });
+                return;
+            }
+
+            var api = ScriptableObject.CreateInstance<TestRunnerApi>();
+            try
+            {
+                api.UnregisterCallbacks(collector);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(api);
             }
         }
 
