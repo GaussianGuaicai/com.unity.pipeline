@@ -14,8 +14,8 @@ namespace Unity.Pipeline.Commands
     interface ICommandExecutor
     {
         /// <summary>
-        /// Queues the request's command to run once the commands before it have ended, and
-        /// returns its execution at once. Awaiting the execution completes with how it ended, on
+        /// Queues the request's command to run once the commands before it have ended, or runs it
+        /// at once when it is immediate, and returns its execution at once. Awaiting the execution completes with how it ended, on
         /// the kind of thread that awaits, main or background; a command that needs the main
         /// thread moves there itself.
         /// </summary>

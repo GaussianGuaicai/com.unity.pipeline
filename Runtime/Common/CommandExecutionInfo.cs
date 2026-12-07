@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Models;
+using Unity.Pipeline.Telemetry;
 
 namespace Unity.Pipeline
 {
@@ -65,6 +66,21 @@ namespace Unity.Pipeline
         /// <summary>The caller's AI client family from the request, or null.</summary>
         internal string ClientName { get; }
 
+        /// <summary>What invoked the caller (plugin, other), or null.</summary>
+        internal string Caller { get; }
+
+        /// <summary>The agent skill driving the caller, or null.</summary>
+        internal string Skill { get; }
+
+        /// <summary>
+        /// Why the command failed: the error code it answered with, such as <c>COMPILATION_ERROR</c>,
+        /// <c>TIMEOUT</c>, <c>CANCELLED</c>, or <c>OTHER</c>; null when it succeeded or did not run.
+        /// </summary>
+        internal string FailureKind { get; }
+
+        /// <summary>What an eval recorded about itself for analytics; null for any other command.</summary>
+        internal EvalAnalyticsDetails EvalDetails { get; }
+
         /// <summary>Create an info describing one finished interaction.</summary>
         /// <param name="requestJson">Raw request JSON, or null when there is no transaction.</param>
         /// <param name="responseJson">Raw response JSON, or null alongside a null request.</param>
@@ -74,13 +90,13 @@ namespace Unity.Pipeline
         /// <param name="parameters">The parameters the command was invoked with, or null.</param>
         public CommandExecutionInfo(string requestJson, string responseJson, CommandInfo command,
             bool success, long durationMs, IReadOnlyDictionary<string, object> parameters = null)
-            : this(requestJson, responseJson, command, success, durationMs, parameters, 0, null, null)
+            : this(requestJson, responseJson, command, success, durationMs, parameters, 0, null, null, null, null, null, null)
         {
         }
 
         CommandExecutionInfo(string requestJson, string responseJson, CommandInfo command, bool success,
             long durationMs, IReadOnlyDictionary<string, object> parameters, long commandId, string clientSource,
-            string clientName)
+            string clientName, string caller, string skill, string failureKind, EvalAnalyticsDetails evalDetails)
         {
             RequestJson = requestJson;
             ResponseJson = responseJson;
@@ -91,6 +107,10 @@ namespace Unity.Pipeline
             CommandId = commandId;
             ClientSource = Bounded(clientSource);
             ClientName = Bounded(clientName);
+            Caller = Bounded(caller);
+            Skill = Bounded(skill);
+            FailureKind = failureKind;
+            EvalDetails = evalDetails;
         }
 
         /// <summary>
@@ -102,7 +122,7 @@ namespace Unity.Pipeline
             string responseJson)
         {
             return new CommandExecutionInfo(requestJson, responseJson, null, false, 0, null,
-                request?.CommandId ?? 0, request?.ClientSource, request?.ClientName);
+                request?.CommandId ?? 0, request?.ClientSource, request?.ClientName, request?.Caller, request?.Skill, null, null);
         }
 
         /// <summary>
@@ -110,11 +130,32 @@ namespace Unity.Pipeline
         /// transaction, with the arguments it was bound to and the request's caller context.
         /// </summary>
         internal static CommandExecutionInfo ForExecution(CommandRequest request, CommandInfo command,
-            IReadOnlyDictionary<string, object> parameters, bool success, long durationMs)
+            IReadOnlyDictionary<string, object> parameters, bool success, long durationMs, string failureKind = null,
+            EvalAnalyticsDetails evalDetails = null)
         {
             var requester = request?.Requester ?? default;
             return new CommandExecutionInfo(null, null, command, success, durationMs, parameters,
-                requester.InvocationId ?? 0, requester.Source, requester.Name);
+                requester.InvocationId ?? 0, requester.Source, requester.Name, requester.Caller, requester.Skill,
+                failureKind, evalDetails);
+        }
+
+        /// <summary>
+        /// The <see cref="FailureKind"/> of an execution that ended with <paramref name="result"/>,
+        /// having answered with <paramref name="errorCode"/> if it returned its own failure.
+        /// </summary>
+        internal static string FailureKindOf(ProtocolExitCode result, string errorCode)
+        {
+            switch (result)
+            {
+                case ProtocolExitCode.Success:
+                    return null;
+                case ProtocolExitCode.TimedOut:
+                    return "TIMEOUT";
+                case ProtocolExitCode.Cancelled:
+                    return "CANCELLED";
+                default:
+                    return string.IsNullOrEmpty(errorCode) ? "OTHER" : errorCode;
+            }
         }
 
         const int MaxClientValueLength = 64;

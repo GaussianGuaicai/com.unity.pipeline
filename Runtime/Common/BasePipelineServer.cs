@@ -21,7 +21,7 @@ namespace Unity.Pipeline
     /// HTTP server that enables CLI tools to execute commands in Unity Editor.
     /// Represents an Instance that can serve as a Pipeline Element for automation.
     /// </summary>
-    public abstract class BasePipelineServer
+    internal abstract class BasePipelineServer
     {
         private const long DefaultMaxRequestBodyBytes = 1 * 1024 * 1024;
 
@@ -98,7 +98,7 @@ namespace Unity.Pipeline
         /// EditorApplication.update in the editor; pumped by RuntimePipelineDriver.Update in a
         /// player; pumped explicitly by tests).
         /// </summary>
-        public Dispatcher Dispatcher => m_Dispatcher;
+        internal Dispatcher Dispatcher => m_Dispatcher;
 
         /// <summary>Creates the server, with its executor over this domain's command registry.</summary>
         protected BasePipelineServer()
@@ -130,7 +130,17 @@ namespace Unity.Pipeline
         /// request is in flight — unsafe for a watchdog. IsListening reliably catches the realistic
         /// failure (listener stopped by a domain reload), which is what we need.
         /// </summary>
-        public bool IsRunning => m_IsRunning && m_HttpListener != null && m_HttpListener.IsListening;
+        public bool IsRunning => m_IsRunning && (!m_ServesHttp || (m_HttpListener != null && m_HttpListener.IsListening));
+
+        /// <summary>
+        /// Whether <see cref="Start"/> opens the HTTP listener. When false the server still starts
+        /// its dispatcher and executor, for another transport to serve, but listens on no port,
+        /// advertises no <c>http</c> endpoint and arms no watchdog. Default true; read at start.
+        /// </summary>
+        internal bool HttpEnabled { get; set; } = true;
+
+        // HttpEnabled as of the last Start, so editing the property mid-run changes nothing.
+        private bool m_ServesHttp;
 
         /// <summary>
         /// When enabled, the server periodically checks its own HTTP listener and re-opens it in
@@ -176,6 +186,9 @@ namespace Unity.Pipeline
         public DateTime StartedAt => m_StartedAt;
 
         private DateTime m_StartedAt;
+
+        // Resolved in Start(), on the main thread: /api/commands is answered on a background thread.
+        private string m_PackageVersion;
 
         /// <summary>
         /// Whether this server registers its <c>http</c> endpoint in <see cref="PipelineEndpoints"/>
@@ -289,21 +302,35 @@ namespace Unity.Pipeline
         /// </summary>
         internal static readonly string[] Capabilities = { "exec.argv", "exec.commandLine", "exec.commandTimeouts" };
 
-        /// <summary>The capability of a server that answers <c>/api/commands?detail=obsolete_names</c>.</summary>
-        internal const string ObsoleteNamesCapability = "commands.obsoleteNames";
+        /// <summary>
+        /// The capability of a server whose <c>pipeline</c> endpoint speaks the Pipeline protocol
+        /// with the unity CLI's exit codes. An Editor of 0.9.0-exp.1 lists that endpoint but answers
+        /// with earlier codes, so a client keys the transport on this, not on the endpoint. Not
+        /// <c>transport.pipeline</c>: unity CLI 1.0.0-beta.15 keys on that name and reads the
+        /// codes from 100 up, so it stays on HTTP.
+        /// </summary>
+        internal const string PipelineTransportCapability = "transport.pipelineProtocol";
 
         /// <summary>
-        /// <see cref="Capabilities"/> plus what only the Editor serves: the obsolete command names,
-        /// which ship as a package file a Player does not carry.
+        /// The capability of a server whose Pipeline protocol transport formats and streams a
+        /// command's result for a client that sends <c>stdout.tty</c>.
         /// </summary>
-        internal static readonly string[] EditorCapabilities = Capabilities.Append(ObsoleteNamesCapability).ToArray();
+        internal const string PipelineTerminalCapability = "pipeline.terminal";
 
         /// <summary>
-        /// Old command name to the full name that replaced it, served by
-        /// <c>/api/commands?detail=obsolete_names</c>. Null on a server that does not serve them,
-        /// which then refuses that detail value like an older package does.
+        /// The capability of a server whose <c>test run</c> and <c>test status</c> replies name every
+        /// field in camelCase (<c>summary.total</c>, <c>results[].fullName</c>). An older server
+        /// answers <c>test run</c> with <c>Summary.Total</c> and both with <c>results[].FullName</c>.
         /// </summary>
-        protected virtual IReadOnlyDictionary<string, string> ObsoleteCommandNames => null;
+        internal const string TestsCamelCaseCapability = "tests.camelCase";
+
+        /// <summary>
+        /// <see cref="Capabilities"/> plus what only the Editor serves: the Pipeline protocol transport
+        /// and the test commands.
+        /// </summary>
+        internal static readonly string[] EditorCapabilities =
+            Capabilities.Append(PipelineTransportCapability)
+                .Append(PipelineTerminalCapability).Append(TestsCamelCaseCapability).ToArray();
 
         /// <summary>Hook invoked once the listener is accepting requests. No-op by default.</summary>
         protected virtual void ServerStarted()
@@ -331,6 +358,12 @@ namespace Unity.Pipeline
         internal bool PortAutoAssigned { get; private set; }
 
         /// <summary>
+        /// Port that auto-assignment tries before it scans the range, so a restarted server can keep
+        /// the port it had. Ignored when outside <see cref="GetPortRange"/> or not free.
+        /// </summary>
+        internal int PreferredPort { get; set; }
+
+        /// <summary>
         /// Start the HTTP server on the specified port or auto-assign from range.
         /// </summary>
         /// <param name="port">Port to bind to, or 0 for auto-assignment from server-specific range</param>
@@ -339,9 +372,10 @@ namespace Unity.Pipeline
             if (m_IsRunning)
                 return;
 
-            m_ServesLocalhost = ShouldServeLocalhost();
-            m_Port = port == 0 ? FindAvailablePort() : port;
-            PortAutoAssigned = port == 0;
+            m_ServesHttp = HttpEnabled;
+            m_ServesLocalhost = m_ServesHttp && ShouldServeLocalhost();
+            m_Port = !m_ServesHttp ? 0 : port == 0 ? FindAvailablePort() : port;
+            PortAutoAssigned = m_ServesHttp && port == 0;
 
             try
             {
@@ -354,15 +388,19 @@ namespace Unity.Pipeline
                 // backed (main-thread-only). Re-runs after every domain reload via [InitializeOnLoad].
                 SecurityTokenManager.GetOrCreateToken();
 
+                m_PackageVersion = PipelinePackageVersion.Current;
+
                 // Mark running before opening the listener so HandleRequests' loop guard stays true
                 // as soon as it starts on the threadpool.
                 m_IsRunning = true;
-                OpenListener();
-
-                System.Console.WriteLine($"Start HTTP server: port:{m_Port}");
+                if (m_ServesHttp)
+                {
+                    OpenListener();
+                    System.Console.WriteLine($"Start HTTP server: port:{m_Port}");
+                }
 
                 m_StartedAt = DateTime.UtcNow;
-                if (AdvertisesEndpoint)
+                if (m_ServesHttp && AdvertisesEndpoint)
                     RegisterEndpoint();
 
                 ArmWatchdog();
@@ -559,7 +597,7 @@ namespace Unity.Pipeline
         /// </summary>
         private void ArmWatchdog()
         {
-            if (!m_WatchdogEnabled || m_WatchdogArmed)
+            if (!m_WatchdogEnabled || m_WatchdogArmed || !m_ServesHttp)
                 return;
 
             m_WatchdogArmed = true;
@@ -1084,205 +1122,25 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
-        /// Handle /api/commands endpoint - returns the available CLI commands.
-        ///
-        /// Optional query parameters (filters combine with AND):
-        ///  - detail: 'full' (default) includes parameters and the generated JSON schema;
-        ///    'compact' returns a lightweight index (command, name, group, description, tags, package) so a
-        ///    client can cheaply browse, then fetch full detail only for the commands it
-        ///    intends to invoke; 'tags' returns a 'tags' array of {tag, count} INSTEAD of
-        ///    'commands' — the entry point to browsing, so a client needs no catalog of its
-        ///    own. Each count covers the tag's whole subtree, so it is exactly what
-        ///    'tag=<that tag>' returns. 'groups' returns a 'groups' array of {group, count} the
-        ///    same way, one row per group including parents that hold only subgroups; each
-        ///    count is exactly what 'group=<that group>' returns. 'obsolete_names', on a server
-        ///    that overrides <see cref="ObsoleteCommandNames"/>, returns an 'obsoleteNames' array of
-        ///    {oldName, command}: each flat name a command had before groups, and its full name now.
-        ///  - query: case-insensitive substring match on full name, description, or any tag.
-        ///  - group: scope to a group and its subgroups ('build' matches 'build' and
-        ///    'build.target' but not 'buildx').
-        ///  - include_tests: 'true' also lists the commands the test assemblies declare, which
-        ///    are hidden by default (they stay executable either way).
-        ///  - tag: scope to a tag subtree via segment-aware prefix match ('assets' matches
-        ///    'assets' and 'assets/import' but not 'assetsx').
-        ///  - group_by: 'flat' (default) returns a 'commands' array; 'package', 'tag' and
-        ///    'group' return a 'groups' array instead ('tag' and 'group' are nested trees
-        ///    mirroring tag/subtag and group.subgroup; untagged or ungrouped commands land in a
-        ///    node with an empty tag or group).
-        ///  - sort: 'name' (default, by full name) or 'package' (originating package, full name as tiebreak);
-        ///    order: 'asc' (default) or 'desc'. Sorting applies to the flat list before
-        ///    pagination and grouping.
-        ///  - offset / limit: paginate the filtered, sorted flat list (applied before
-        ///    grouping, so pages are deterministic); 'total' reports the match count before
-        ///    pagination while 'count' is the number of commands actually returned.
+        /// Handle /api/commands endpoint - returns the available CLI commands, built by
+        /// <see cref="BuildCommandCatalog"/> from the query string.
         /// </summary>
         private async Task HandleCommandsRequest(HttpListenerRequest request, HttpListenerResponse response)
         {
             try
             {
-                var queryString = request.QueryString;
-
-                var detail = queryString["detail"] ?? "full";
-                bool fullDetail = false;
-                var tagIndex = false;
-                var groupIndex = false;
-                var obsoleteNames = ObsoleteCommandNames;
-                var obsoleteIndex = false;
-                if (string.Equals(detail, "full", StringComparison.OrdinalIgnoreCase))
-                    fullDetail = true;
-                else if (string.Equals(detail, "compact", StringComparison.OrdinalIgnoreCase))
-                    fullDetail = false;
-                else if (string.Equals(detail, "tags", StringComparison.OrdinalIgnoreCase))
-                    tagIndex = true;
-                else if (string.Equals(detail, "groups", StringComparison.OrdinalIgnoreCase))
-                    groupIndex = true;
-                else if (obsoleteNames != null && string.Equals(detail, "obsolete_names", StringComparison.OrdinalIgnoreCase))
-                    obsoleteIndex = true;
-                else
+                Dictionary<string, object> catalog;
+                try
                 {
-                    var accepted = obsoleteNames != null ? "compact, full, tags, groups, obsolete_names" : "compact, full, tags, groups";
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"Unknown detail value '{detail}'. Accepted values: {accepted}");
+                    catalog = BuildCommandCatalog(name => request.QueryString[name], BuildServerBlock());
+                }
+                catch (ArgumentException ex)
+                {
+                    await SendStatusResponse(response, 400, "Invalid Request", ex.Message);
                     return;
                 }
 
-                var groupBy = queryString["group_by"] ?? "flat";
-                var groupByPackage = string.Equals(groupBy, "package", StringComparison.OrdinalIgnoreCase);
-                var groupByTag = string.Equals(groupBy, "tag", StringComparison.OrdinalIgnoreCase);
-                var groupByGroup = string.Equals(groupBy, "group", StringComparison.OrdinalIgnoreCase);
-                if (!groupByPackage && !groupByTag && !groupByGroup && !string.Equals(groupBy, "flat", StringComparison.OrdinalIgnoreCase))
-                {
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"Unknown group_by value '{groupBy}'. Accepted values: flat, package, tag, group");
-                    return;
-                }
-
-                // Grouping an index is meaningless — its rows ARE the tags or groups — so refuse
-                // the combination rather than silently ignoring one of the two.
-                if ((tagIndex || groupIndex) && (groupByPackage || groupByTag || groupByGroup))
-                {
-                    var kind = tagIndex ? "tag" : "group";
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"detail={kind}s cannot be combined with group_by='{groupBy}'. The {kind} index is "
-                        + $"already one row per {kind}; use group_by with detail=compact or detail=full.");
-                    return;
-                }
-
-                var sort = queryString["sort"] ?? "name";
-                var sortByPackage = string.Equals(sort, "package", StringComparison.OrdinalIgnoreCase);
-                if (!sortByPackage && !string.Equals(sort, "name", StringComparison.OrdinalIgnoreCase))
-                {
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"Unknown sort value '{sort}'. Accepted values: name, package");
-                    return;
-                }
-
-                // A tag belongs to no single package, so there is nothing for a package sort to
-                // order a tag index by — refuse rather than silently falling back to name order.
-                if ((tagIndex || groupIndex) && sortByPackage)
-                {
-                    var kind = tagIndex ? "tag" : "group";
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"detail={kind}s cannot be combined with sort=package. A {kind} is not owned by a "
-                        + "package; use sort=name, or sort=package with detail=compact or detail=full.");
-                    return;
-                }
-
-                // An obsolete name is not a command: it has no package, tag or group to order,
-                // group or scope it by.
-                if (obsoleteIndex && (groupByPackage || groupByTag || groupByGroup || sortByPackage
-                        || queryString["tag"] != null || queryString["group"] != null))
-                {
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        "detail=obsolete_names cannot be combined with group_by, sort=package, tag or group. "
-                        + "Narrow it with query; order, offset and limit apply.");
-                    return;
-                }
-
-                var order = queryString["order"] ?? "asc";
-                var descending = string.Equals(order, "desc", StringComparison.OrdinalIgnoreCase);
-                if (!descending && !string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase))
-                {
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"Unknown order value '{order}'. Accepted values: asc, desc");
-                    return;
-                }
-
-                var offset = 0;
-                if (queryString["offset"] != null
-                    && (!int.TryParse(queryString["offset"], out offset) || offset < 0))
-                {
-                    await SendStatusResponse(response, 400, "Invalid Request",
-                        $"Invalid offset value '{queryString["offset"]}'. Expected a non-negative integer");
-                    return;
-                }
-
-                int? limit = null;
-                if (queryString["limit"] != null)
-                {
-                    if (!int.TryParse(queryString["limit"], out var parsedLimit) || parsedLimit < 0)
-                    {
-                        await SendStatusResponse(response, 400, "Invalid Request",
-                            $"Invalid limit value '{queryString["limit"]}'. Expected a non-negative integer");
-                        return;
-                    }
-                    limit = parsedLimit;
-                }
-
-                var query = queryString["query"];
-                if (obsoleteIndex)
-                {
-                    await SendObsoleteNamesResponse(response, obsoleteNames, query, descending, offset, limit);
-                    return;
-                }
-
-                var tag = queryString["tag"];
-                var group = queryString["group"];
-                var includeTests = string.Equals(queryString["include_tests"], "true", StringComparison.OrdinalIgnoreCase);
-
-                var filtered = CommandRegistry.DiscoverCommands()
-                    .Where(c => (includeTests || !IsTestCommand(c))
-                        && MatchesQuery(c, query) && MatchesTagSubtree(c, tag) && MatchesGroupSubtree(c, group));
-                // The tag index is a different projection of the same filtered set: one row per
-                // distinct tag, so pagination and sorting apply to TAGS rather than to commands.
-                if (tagIndex)
-                {
-                    await SendTagIndexResponse(response, filtered.ToList(), descending, offset, limit);
-                    return;
-                }
-                if (groupIndex)
-                {
-                    await SendGroupIndexResponse(response, filtered.ToList(), group, descending, offset, limit);
-                    return;
-                }
-
-                var matching = SortCommands(filtered, sortByPackage, descending).ToList();
-
-                // Paginate the flat, sorted list before any grouping so pages are deterministic.
-                IEnumerable<CommandInfo> window = matching.Skip(offset);
-                if (limit.HasValue)
-                    window = window.Take(limit.Value);
-                var page = window.ToList();
-
-                Func<CommandInfo, object> project = c =>
-                    fullDetail ? BuildFullCommandResponse(c) : BuildCompactCommandResponse(c);
-
-                var responseData = new Dictionary<string, object>();
-                if (groupByPackage)
-                    responseData["groups"] = BuildPackageGroups(page, project);
-                else if (groupByTag)
-                    responseData["groups"] = BuildTagTree(page, project);
-                else if (groupByGroup)
-                    responseData["groups"] = BuildGroupTree(page, project);
-                else
-                    responseData["commands"] = page.Select(project).ToList();
-                responseData["count"] = page.Count;
-                responseData["total"] = matching.Count;
-                responseData["offset"] = offset;
-                responseData["limit"] = limit;
-                responseData["server"] = BuildServerBlock();
-
-                await SendJsonPayload(response, responseData);
+                await SendJsonPayload(response, catalog);
             }
             catch (Exception ex)
             {
@@ -1303,17 +1161,175 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
+        /// The registry's catalog, as /api/commands serves it and the pipeline list_commands
+        /// command returns it.
+        ///
+        /// Optional query parameters (filters combine with AND):
+        ///  - detail: 'full' (default) includes parameters and the generated JSON schema;
+        ///    'compact' returns a lightweight index (command, name, group, description, tags, package) so a
+        ///    client can cheaply browse, then fetch full detail only for the commands it
+        ///    intends to invoke; 'tags' returns a 'tags' array of {tag, count} INSTEAD of
+        ///    'commands' — the entry point to browsing, so a client needs no catalog of its
+        ///    own. Each count covers the tag's whole subtree, so it is exactly what
+        ///    'tag=<that tag>' returns. 'groups' returns a 'groups' array of {group, count} the
+        ///    same way, one row per group including parents that hold only subgroups; each
+        ///    count is exactly what 'group=<that group>' returns.
+        ///  - query: case-insensitive substring match on full name, description, or any tag.
+        ///  - group: scope to a group and its subgroups ('build' matches 'build' and
+        ///    'build.target' but not 'buildx').
+        ///  - include_tests: 'true' also lists the commands the test assemblies declare, which
+        ///    are hidden by default (they stay executable either way).
+        ///  - tag: scope to a tag subtree via segment-aware prefix match ('assets' matches
+        ///    'assets' and 'assets/import' but not 'assetsx').
+        ///  - group_by: 'flat' (default) returns a 'commands' array; 'package', 'tag' and
+        ///    'group' return a 'groups' array instead ('tag' and 'group' are nested trees
+        ///    mirroring tag/subtag and group.subgroup; untagged or ungrouped commands land in a
+        ///    node with an empty tag or group).
+        ///  - sort: 'name' (default, by full name) or 'package' (originating package, full name as tiebreak);
+        ///    order: 'asc' (default) or 'desc'. Sorting applies to the flat list before
+        ///    pagination and grouping.
+        ///  - offset / limit: paginate the filtered, sorted flat list (applied before
+        ///    grouping, so pages are deterministic); 'total' reports the match count before
+        ///    pagination while 'count' is the number of commands actually returned.
+        /// </summary>
+        /// <param name="option">The value of each option above by its name, or null when it isn't given.</param>
+        /// <param name="server">The responding server's identity, under 'server'; omitted when null.</param>
+        /// <exception cref="ArgumentException">An option's value is unknown, or can't be combined with another's.</exception>
+        internal static Dictionary<string, object> BuildCommandCatalog(Func<string, string> option, object server)
+        {
+            var detail = option("detail") ?? "full";
+            bool fullDetail = false;
+            var tagIndex = false;
+            var groupIndex = false;
+            if (string.Equals(detail, "full", StringComparison.OrdinalIgnoreCase))
+                fullDetail = true;
+            else if (string.Equals(detail, "compact", StringComparison.OrdinalIgnoreCase))
+                fullDetail = false;
+            else if (string.Equals(detail, "tags", StringComparison.OrdinalIgnoreCase))
+                tagIndex = true;
+            else if (string.Equals(detail, "groups", StringComparison.OrdinalIgnoreCase))
+                groupIndex = true;
+            else
+                throw new ArgumentException($"Unknown detail value '{detail}'. Accepted values: compact, full, tags, groups");
+
+            var groupBy = option("group_by") ?? "flat";
+            var groupByPackage = string.Equals(groupBy, "package", StringComparison.OrdinalIgnoreCase);
+            var groupByTag = string.Equals(groupBy, "tag", StringComparison.OrdinalIgnoreCase);
+            var groupByGroup = string.Equals(groupBy, "group", StringComparison.OrdinalIgnoreCase);
+            if (!groupByPackage && !groupByTag && !groupByGroup && !string.Equals(groupBy, "flat", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"Unknown group_by value '{groupBy}'. Accepted values: flat, package, tag, group");
+
+            // Grouping an index is meaningless — its rows ARE the tags or groups — so refuse
+            // the combination rather than silently ignoring one of the two.
+            if ((tagIndex || groupIndex) && (groupByPackage || groupByTag || groupByGroup))
+            {
+                var kind = tagIndex ? "tag" : "group";
+                throw new ArgumentException($"detail={kind}s cannot be combined with group_by='{groupBy}'. The {kind} index is "
+                    + $"already one row per {kind}; use group_by with detail=compact or detail=full.");
+            }
+
+            var sort = option("sort") ?? "name";
+            var sortByPackage = string.Equals(sort, "package", StringComparison.OrdinalIgnoreCase);
+            if (!sortByPackage && !string.Equals(sort, "name", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"Unknown sort value '{sort}'. Accepted values: name, package");
+
+            // A tag belongs to no single package, so there is nothing for a package sort to
+            // order a tag index by — refuse rather than silently falling back to name order.
+            if ((tagIndex || groupIndex) && sortByPackage)
+            {
+                var kind = tagIndex ? "tag" : "group";
+                throw new ArgumentException($"detail={kind}s cannot be combined with sort=package. A {kind} is not owned by a "
+                    + "package; use sort=name, or sort=package with detail=compact or detail=full.");
+            }
+
+            var order = option("order") ?? "asc";
+            var descending = string.Equals(order, "desc", StringComparison.OrdinalIgnoreCase);
+            if (!descending && !string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"Unknown order value '{order}'. Accepted values: asc, desc");
+
+            var offset = 0;
+            if (option("offset") != null
+                && (!int.TryParse(option("offset"), out offset) || offset < 0))
+                throw new ArgumentException($"Invalid offset value '{option("offset")}'. Expected a non-negative integer");
+
+            int? limit = null;
+            if (option("limit") != null)
+            {
+                if (!int.TryParse(option("limit"), out var parsedLimit) || parsedLimit < 0)
+                    throw new ArgumentException($"Invalid limit value '{option("limit")}'. Expected a non-negative integer");
+                limit = parsedLimit;
+            }
+
+            var query = option("query");
+
+            var tag = option("tag");
+            var group = option("group");
+            var includeTests = string.Equals(option("include_tests"), "true", StringComparison.OrdinalIgnoreCase);
+
+            var filtered = CommandRegistry.DiscoverCommands()
+                .Where(c => (includeTests || !IsTestCommand(c))
+                    && MatchesQuery(c, query) && MatchesTagSubtree(c, tag) && MatchesGroupSubtree(c, group));
+            // The tag index is a different projection of the same filtered set: one row per
+            // distinct tag, so pagination and sorting apply to TAGS rather than to commands.
+            if (tagIndex)
+                return BuildTagIndex(filtered.ToList(), descending, offset, limit, server);
+            if (groupIndex)
+                return BuildGroupIndex(filtered.ToList(), group, descending, offset, limit, server);
+
+            var matching = SortCommands(filtered, sortByPackage, descending).ToList();
+
+            // Paginate the flat, sorted list before any grouping so pages are deterministic.
+            IEnumerable<CommandInfo> window = matching.Skip(offset);
+            if (limit.HasValue)
+                window = window.Take(limit.Value);
+            var page = window.ToList();
+
+            Func<CommandInfo, object> project = c =>
+                fullDetail ? BuildFullCommandResponse(c) : BuildCompactCommandResponse(c);
+
+            var responseData = new Dictionary<string, object>();
+            if (groupByPackage)
+                responseData["groups"] = BuildPackageGroups(page, project);
+            else if (groupByTag)
+                responseData["groups"] = BuildTagTree(page, project);
+            else if (groupByGroup)
+                responseData["groups"] = BuildGroupTree(page, project);
+            else
+                responseData["commands"] = page.Select(project).ToList();
+            responseData["count"] = page.Count;
+            responseData["total"] = matching.Count;
+            responseData["offset"] = offset;
+            responseData["limit"] = limit;
+            if (server != null)
+                responseData["server"] = server;
+            return responseData;
+        }
+
+        /// <summary>
         /// The responding server's identity, carried by every /api/commands response.
         /// </summary>
         private object BuildServerBlock()
         {
             return new
             {
-                version = "0.0.1", // TODO: Get from package.json
+                version = ReportedVersion(m_PackageVersion),
                 port = m_Port,
                 startTime = StartedAt
             };
         }
+
+        /// <summary>What /api/commands reports as server.version when the package version is unknown.</summary>
+        internal const string UnknownVersion = "unknown";
+
+        /// <summary>
+        /// The server.version to report: the package version, or <see cref="UnknownVersion"/> when it
+        /// could not be resolved (a Player built without the Pipeline build processor). Always a
+        /// string, so clients that print it never show a null.
+        /// </summary>
+        /// <param name="packageVersion">The resolved package version, or null.</param>
+        /// <returns>The version to put on the wire.</returns>
+        internal static string ReportedVersion(string packageVersion) =>
+            string.IsNullOrEmpty(packageVersion) ? UnknownVersion : packageVersion;
 
         /// <summary>
         /// Serialize a 200 response body and write it out.
@@ -1333,46 +1349,12 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
-        /// Answer detail=obsolete_names: one {oldName, command} row per old command name, ordered
-        /// by old name. <paramref name="query"/> keeps the rows whose old or full name contains it.
-        /// </summary>
-        private async Task SendObsoleteNamesResponse(HttpListenerResponse response,
-            IReadOnlyDictionary<string, string> obsoleteNames, string query, bool descending, int offset, int? limit)
-        {
-            bool Matches(string name) => string.IsNullOrEmpty(query) || name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
-
-            IEnumerable<KeyValuePair<string, string>> ordered = obsoleteNames
-                .Where(pair => Matches(pair.Key) || Matches(pair.Value))
-                .OrderBy(pair => pair.Key, StringComparer.Ordinal);
-            if (descending)
-                ordered = ordered.Reverse();
-            var all = ordered.ToList();
-
-            IEnumerable<KeyValuePair<string, string>> window = all.Skip(offset);
-            if (limit.HasValue)
-                window = window.Take(limit.Value);
-            var page = window.ToList();
-
-            var responseData = new Dictionary<string, object>
-            {
-                ["obsoleteNames"] = page.Select(pair => new { oldName = pair.Key, command = pair.Value }).ToList(),
-                ["count"] = page.Count,
-                ["total"] = all.Count,
-                ["offset"] = offset,
-                ["limit"] = limit,
-                ["server"] = BuildServerBlock()
-            };
-
-            await SendJsonPayload(response, responseData);
-        }
-
-        /// <summary>
-        /// Answer detail=tags: one row per distinct tag carried by <paramref name="commands"/>,
+        /// The catalog for detail=tags: one row per distinct tag carried by <paramref name="commands"/>,
         /// each with the number of commands in that tag's subtree — so a row's count is exactly
         /// what a follow-up 'tag=&lt;that tag&gt;' request returns.
         /// </summary>
-        private async Task SendTagIndexResponse(HttpListenerResponse response,
-            List<CommandInfo> commands, bool descending, int offset, int? limit)
+        private static Dictionary<string, object> BuildTagIndex(List<CommandInfo> commands, bool descending, int offset,
+            int? limit, object server)
         {
             // Ordinal ordering: tags are validated lowercase '/'-separated paths, so this is both
             // deterministic and the order a client can reproduce without knowing a culture.
@@ -1408,20 +1390,20 @@ namespace Unity.Pipeline
                 ["count"] = page.Count,
                 ["total"] = allTags.Count,
                 ["offset"] = offset,
-                ["limit"] = limit,
-                ["server"] = BuildServerBlock()
+                ["limit"] = limit
             };
-
-            await SendJsonPayload(response, responseData);
+            if (server != null)
+                responseData["server"] = server;
+            return responseData;
         }
 
         /// <summary>
-        /// Answer detail=groups: one row per group the filtered commands define, parents that hold
+        /// The catalog for detail=groups: one row per group the filtered commands define, parents that hold
         /// only subgroups included (<c>animation</c> for <c>animation.clip</c>), each with the number
         /// of commands in its subtree — exactly what a follow-up 'group=&lt;that group&gt;' returns.
         /// </summary>
-        private async Task SendGroupIndexResponse(HttpListenerResponse response,
-            List<CommandInfo> commands, string scope, bool descending, int offset, int? limit)
+        private static Dictionary<string, object> BuildGroupIndex(List<CommandInfo> commands, string scope, bool descending,
+            int offset, int? limit, object server)
         {
             // Under a group filter, the parents above it are not part of the answer.
             bool InScope(string group) => string.IsNullOrEmpty(scope) || CommandInfo.IsInGroupSubtree(group, scope);
@@ -1458,11 +1440,11 @@ namespace Unity.Pipeline
                 ["count"] = page.Count,
                 ["total"] = allGroups.Count,
                 ["offset"] = offset,
-                ["limit"] = limit,
-                ["server"] = BuildServerBlock()
+                ["limit"] = limit
             };
-
-            await SendJsonPayload(response, responseData);
+            if (server != null)
+                responseData["server"] = server;
+            return responseData;
         }
 
         /// <summary>
@@ -1470,7 +1452,7 @@ namespace Unity.Pipeline
         /// </summary>
         private static object BuildCompactCommandResponse(CommandInfo command)
         {
-            return new
+            return WithEffectHints(JObject.FromObject(new
             {
                 command = command.FullName,
                 name = command.Name,
@@ -1478,13 +1460,47 @@ namespace Unity.Pipeline
                 description = command.Description,
                 tags = command.Tags,
                 package = command.Package
-            };
+            }), command.Effect);
+        }
+
+        /// <summary>
+        /// Adds the <c>readOnly</c>, <c>destructive</c> and <c>idempotent</c> hints that
+        /// <paramref name="effect"/> stands for to a catalog entry. A command that declares no effect
+        /// gets none, so a client tells "not declared" from "declared false" and decides on its own.
+        /// </summary>
+        internal static JObject WithEffectHints(JObject entry, CommandEffect effect)
+        {
+            bool readOnly, destructive, idempotent;
+            switch (effect)
+            {
+                case CommandEffect.ReadOnly:
+                    (readOnly, destructive, idempotent) = (true, false, true);
+                    break;
+                case CommandEffect.Idempotent:
+                    (readOnly, destructive, idempotent) = (false, false, true);
+                    break;
+                case CommandEffect.Additive:
+                    (readOnly, destructive, idempotent) = (false, false, false);
+                    break;
+                case CommandEffect.Destructive:
+                    (readOnly, destructive, idempotent) = (false, true, false);
+                    break;
+                default:
+                    return entry;
+            }
+
+            // ReadOnly also serves idempotent=true. MCP clients only weigh the idempotent hint
+            // when readOnly is false, so the pair carries no extra meaning.
+            entry["readOnly"] = readOnly;
+            entry["destructive"] = destructive;
+            entry["idempotent"] = idempotent;
+            return entry;
         }
 
         /// <summary>
         /// Build the complete JSON response object for a single command (detail=full).
         /// </summary>
-        private object BuildFullCommandResponse(CommandInfo command)
+        private static object BuildFullCommandResponse(CommandInfo command)
         {
             var entry = BuildCommandEntry(command);
             entry["schema"] = JsonSchemaGenerator.GenerateCommandSchema(command);
@@ -1500,9 +1516,9 @@ namespace Unity.Pipeline
         /// rather than building the full response and dropping the schema, because generating and
         /// serializing a schema nobody reads is pure waste on the interactive retry path.
         /// </summary>
-        private JObject BuildCommandEntry(CommandInfo command)
+        private static JObject BuildCommandEntry(CommandInfo command)
         {
-            return JObject.FromObject(new
+            var entry = JObject.FromObject(new
             {
                 command = command.FullName,
                 name = command.Name,
@@ -1520,6 +1536,7 @@ namespace Unity.Pipeline
                     defaultValue = p.DefaultValue
                 }).ToList()
             });
+            return WithEffectHints(entry, command.Effect);
         }
 
         /// <summary>
@@ -1574,7 +1591,10 @@ namespace Unity.Pipeline
         /// any client that meets a <c>kind</c> it does not recognize, so it must stay useful on
         /// its own.
         /// </summary>
-        internal static string DescribeArgProblems(CommandInfo command, List<ArgProblem> problems)
+        /// <param name="structured">The problems are about the keys of a structured <c>parameters</c>
+        /// object rather than flags, so names are quoted as keys: a client that sent JSON cannot pass
+        /// the <c>--name</c> a flag spelling would suggest.</param>
+        internal static string DescribeArgProblems(CommandInfo command, List<ArgProblem> problems, bool structured = false)
         {
             if (problems == null || problems.Count == 0)
                 return "Invalid arguments";
@@ -1597,9 +1617,13 @@ namespace Unity.Pipeline
                         parts.Add($"--{problem.Name} was given more than once.");
                         break;
                     case ArgProblemKind.UnknownName:
-                        parts.Add(problem.Suggestion != null
-                            ? $"{command.FullName} has no parameter --{problem.Name}. Did you mean --{problem.Suggestion}?"
-                            : $"{command.FullName} has no parameter --{problem.Name}. Valid parameters: {DescribeParameterNames(command)}.");
+                        parts.Add(structured
+                            ? problem.Suggestion != null
+                                ? $"{command.FullName} has no parameter '{problem.Name}'. Did you mean '{problem.Suggestion}'?"
+                                : $"{command.FullName} has no parameter '{problem.Name}'. Valid parameters: {DescribeParameterNames(command, string.Empty)}."
+                            : problem.Suggestion != null
+                                ? $"{command.FullName} has no parameter --{problem.Name}. Did you mean --{problem.Suggestion}?"
+                                : $"{command.FullName} has no parameter --{problem.Name}. Valid parameters: {DescribeParameterNames(command, "--")}.");
                         break;
                     case ArgProblemKind.BareAssignment:
                         parts.Add($"'{problem.Token}' looks like a flag written without dashes. Use --name value instead.");
@@ -1622,12 +1646,12 @@ namespace Unity.Pipeline
             return string.Join(" ", parts);
         }
 
-        /// <summary>Every declared parameter of the command, flag-spelled, or "(none)".</summary>
-        private static string DescribeParameterNames(CommandInfo command)
+        /// <summary>Every declared parameter of the command, each after <paramref name="prefix"/>, or "(none)".</summary>
+        private static string DescribeParameterNames(CommandInfo command, string prefix)
         {
             if (command.Parameters.Count == 0)
                 return "(none)";
-            return string.Join(", ", command.Parameters.Select(p => "--" + p.Name));
+            return string.Join(", ", command.Parameters.Select(p => prefix + p.Name));
         }
 
         /// <summary>
@@ -1889,7 +1913,7 @@ namespace Unity.Pipeline
         /// /api/progress and a running job's <c>progress</c> field — kept as one helper so the two
         /// can't drift out of sync with each other or the documented contract.
         /// </summary>
-        private static object BuildProgressPayload(CommandProgress progress)
+        internal static object BuildProgressPayload(CommandProgress progress)
         {
             if (progress == null)
                 return null;
@@ -1947,7 +1971,8 @@ namespace Unity.Pipeline
         /// <summary>
         /// Serialize one job to the wire shape shared by the job endpoints. An ended job completed
         /// when its command returned (its output is its result, a returned failure included),
-        /// failed when it threw, and was canceled when its cancellation took effect.
+        /// failed when it threw or returned a failure that fails the envelope (its output is then
+        /// still its result), and was canceled when its cancellation took effect.
         /// </summary>
         private object BuildJobResponse(Job job, bool omitNulls, string warning = null)
         {
@@ -1959,6 +1984,7 @@ namespace Unity.Pipeline
             object result = null;
             string error = null;
             string errorDetails = null;
+            string errorCode = null;
             switch (state)
             {
                 case CommandExecutionState.Queued:
@@ -1969,9 +1995,46 @@ namespace Unity.Pipeline
                     break;
                 default:
                     var written = job.Out.ToString();
-                    if (execution.Result == CommandResult.Cancelled)
+                    if (execution.Result == ProtocolExitCode.Cancelled && execution.CancellationRequested)
+                    {
+                        // Canceled on request; what it wrote before stopping is kept, and why it
+                        // stopped where it did, if it logged that.
+                        wireState = "canceled";
+                        if (execution.ReturnsExitCode && !string.IsNullOrEmpty(written) && written != "null")
+                            result = ExecResponseSerializer.ResultFromOutput(written, omitNulls);
+                        if (execution.ReturnsExitCode)
+                            errorDetails = ErrorText(job.Error);
+                    }
+                    else if (execution.ReturnsExitCode)
+                    {
+                        // Its exit code alone says how it ended; a failure keeps what it wrote.
+                        if (!string.IsNullOrEmpty(written) && written != "null")
+                            result = ExecResponseSerializer.ResultFromOutput(written, omitNulls);
+                        if (execution.Result == ProtocolExitCode.Success)
+                        {
+                            wireState = "completed";
+                        }
+                        else
+                        {
+                            wireState = "failed";
+                            error = FailureCategory(execution.Result);
+                            errorDetails = ErrorText(job.Error);
+                            if (execution.Result == ProtocolExitCode.TimedOut)
+                                errorCode = "TIMEOUT";
+                        }
+                    }
+                    else if (execution.Result == ProtocolExitCode.Cancelled)
                     {
                         wireState = "canceled";
+                    }
+                    else if (!string.IsNullOrEmpty(written) && execution.ReturnedFailure is { } failure)
+                    {
+                        // Answered like the synchronous reply: failed, with the command's payload.
+                        wireState = "failed";
+                        error = failure.Error;
+                        errorDetails = failure.ErrorDetails;
+                        errorCode = failure.ErrorCode;
+                        result = ExecResponseSerializer.ResultFromOutput(written, omitNulls);
                     }
                     else if (!string.IsNullOrEmpty(written))
                     {
@@ -1983,7 +2046,7 @@ namespace Unity.Pipeline
                     else
                     {
                         wireState = "failed";
-                        error = execution.Result == CommandResult.InvalidArguments
+                        error = execution.Result == ProtocolExitCode.InvalidUsage
                             ? "Parameter Validation Failed"
                             : "Command Execution Failed";
                         errorDetails = ErrorText(job.Error);
@@ -2003,11 +2066,62 @@ namespace Unity.Pipeline
                 result,
                 error,
                 errorDetails,
+                errorCode,
                 progress = state == CommandExecutionState.Running ? BuildProgressPayload(execution.Progress) : null,
                 // Corrective guidance for the caller (e.g. an unparseable omit_nulls value);
                 // null when there is nothing to say.
                 warnings = warning == null ? null : new[] { warning }
             };
+        }
+
+        /// <summary>The <c>error</c> a failed reply names for a command that ended with <paramref name="code"/>.</summary>
+        private static string FailureCategory(ProtocolExitCode? code)
+        {
+            switch (code)
+            {
+                case ProtocolExitCode.InvalidUsage:
+                    return "Parameter Validation Failed";
+                case ProtocolExitCode.NotFound:
+                    return "Not Found";
+                case ProtocolExitCode.Cancelled:
+                    return "Command Cancelled";
+                case ProtocolExitCode.TimedOut:
+                    return "Request Timed Out";
+                default:
+                    return "Command Execution Failed";
+            }
+        }
+
+        /// <summary>
+        /// Answers a command that returns its exit code: 200 with what it wrote when it succeeded,
+        /// a null result when it wrote nothing; otherwise the failure its exit code names, with what
+        /// it logged as the details and what it wrote, if anything, kept as the result.
+        /// </summary>
+        private async Task SendExitCodeResponse(HttpListenerResponse response, string cmd, ProtocolExitCode code,
+            string written, string details, bool rawForm, IReadOnlyDictionary<string, object> bound,
+            string requestBody, bool verbose, bool omitNulls, CommandExecutionRequest commandRequest)
+        {
+            var returned = written.Length == 0 || written == "null" ? null : new JRaw(written);
+            if (code == ProtocolExitCode.Success)
+            {
+                await SendExecResponse(response, 200,
+                    WithBoundParameters(CommandExecutionResponse.CmdSuccess(cmd, returned), rawForm, bound),
+                    requestBody, verbose, omitNulls, commandRequest);
+                return;
+            }
+
+            var failed = code == ProtocolExitCode.TimedOut
+                ? CommandExecutionResponse.CmdTimeout(cmd, details)
+                : CommandExecutionResponse.CmdFailure(cmd, FailureCategory(code),
+                    details ?? (code == ProtocolExitCode.Cancelled ? "The command was cancelled before it ended." : null));
+            if (returned != null)
+            {
+                failed.Result = returned;
+                failed.KeepsResultOnFailure = true;
+            }
+            var status = code == ProtocolExitCode.TimedOut ? 504 : 400;
+            await SendExecResponse(response, status, WithBoundParameters(failed, rawForm, bound),
+                requestBody, verbose, omitNulls, commandRequest);
         }
 
         /// <summary>What a command wrote to its Error, without the line break that ends it; null when nothing.</summary>
@@ -2190,8 +2304,8 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
-        /// Shared wire projection of a DialogInfo, used by /api/dialog, dialogsDuringExecution, the
-        /// busy-gate, and (internal, via InternalsVisibleTo) EditorPipelineServer's /api/status.
+        /// Shared wire projection of a DialogInfo, used by /api/dialog, the busy-gate, and (internal,
+        /// via InternalsVisibleTo) EditorPipelineServer's /api/status.
         /// </summary>
         internal static object BuildDialogPayload(DialogInfo info) => new
         {
@@ -2368,31 +2482,17 @@ namespace Unity.Pipeline
                     // raw form the request used.
                     commandRequest.Argv = rawTokens;
 
-                    // A group named with nothing after it is answered with its listing: it names
-                    // no command, so it never reaches the executor.
-                    var index = CommandRegistry.Index;
-                    var group = TryResolveRawCommand(rawTokens, index).ListedGroup;
+                    // A group named with nothing after it is answered with its listing, by the
+                    // executor, at once: a listing is not a job. Refused with an error code, so a
+                    // client does not read it as a server too old for raw requests.
+                    var group = commandRequest.Job ? TryResolveRawCommand(rawTokens, CommandRegistry.Index).ListedGroup : null;
                     if (group != null)
                     {
-                        if (commandRequest.Job)
-                        {
-                            // A listing is answered at once and is not a job. Refused with an error
-                            // code, so a client does not read it as a server too old for raw requests.
-                            var notACommand = EchoIfRaw(CommandExecutionResponse.CmdFailure(group, "Invalid Request",
-                                $"'{group}' is a group, not a command, so it cannot run as a job. " +
-                                $"Name a command in it, as '{group} <name>'."));
-                            notACommand.ErrorCode = GroupNotACommandErrorCode;
-                            await SendExecResponse(response, 400, notACommand, requestBody, verbose, omitNulls);
-                            return;
-                        }
-
-                        // A listing binds nothing, but it is a raw-form success, and every raw-form
-                        // success echoes its bound parameters: a client reads a missing echo as a
-                        // server too old to parse command lines.
-                        var listing = WithBoundParameters(CommandExecutionResponse.CmdSuccess(group,
-                            BuildGroupListing(group, index)), rawForm, null);
-                        listing.ListedGroup = group;
-                        await SendExecResponse(response, 200, listing, requestBody, verbose, omitNulls);
+                        var notACommand = EchoIfRaw(CommandExecutionResponse.CmdFailure(group, "Invalid Request",
+                            $"'{group}' is a group, not a command, so it cannot run as a job. " +
+                            $"Name a command in it, as '{group} <name>'."));
+                        notACommand.ErrorCode = GroupNotACommandErrorCode;
+                        await SendExecResponse(response, 400, notACommand, requestBody, verbose, omitNulls);
                         return;
                     }
 
@@ -2417,7 +2517,8 @@ namespace Unity.Pipeline
                     return new CommandRequest(cmd, arguments, null, output, error)
                     {
                         Timeout = PipelineTimeout.FromRequest(commandRequest.Timeout),
-                        Requester = new Requester(commandRequest.ClientSource, commandRequest.ClientName, commandRequest.CommandId),
+                        Requester = new Requester(commandRequest.ClientSource, commandRequest.ClientName, commandRequest.CommandId,
+                            commandRequest.Caller, commandRequest.Skill),
                         ParametersJson = rawTokens == null ? (commandRequest.Parameters ?? new JObject()).ToString(Formatting.None) : null,
                     };
                 }
@@ -2463,11 +2564,46 @@ namespace Unity.Pipeline
                 var result = await execution;
                 cmd = execution.Command;
 
+                if (execution.ListedGroup != null)
+                {
+                    // A listing binds nothing, but it is a raw-form success, and every raw-form
+                    // success echoes its bound parameters: a client reads a missing echo as a
+                    // server too old to parse command lines. Not a command's transaction.
+                    var listing = WithBoundParameters(CommandExecutionResponse.CmdSuccess(cmd, new JRaw(output.ToString())),
+                        rawForm, null);
+                    listing.ListedGroup = execution.ListedGroup;
+                    await SendExecResponse(response, 200, listing, requestBody, verbose, omitNulls);
+                    return;
+                }
+
                 // A command that returned answers with what it returned, a returned failure
                 // included; one that threw answers with why. The output is already the JSON this
                 // reply's flags give the result, so it is embedded as it is; a null result as
                 // null, which the envelope's own settings keep or drop as they always did.
                 var written = output.ToString();
+                if (execution.ReturnsExitCode)
+                {
+                    // Its exit code alone says how it ended: a success with nothing written is a
+                    // null result, and a failure fails the reply, carrying what it wrote and why.
+                    await SendExitCodeResponse(response, cmd, result, written, ErrorText(error), rawForm,
+                        execution.Parameters, requestBody, verbose, omitNulls, commandRequest);
+                    return;
+                }
+
+                if (written.Length > 0 && execution.ReturnedFailure is { } failure)
+                {
+                    // A returned failure that asks to fail the envelope: the reply fails with its
+                    // status and category, and still carries what the command returned.
+                    var failed = CommandExecutionResponse.CmdFailure(cmd, failure.Error, failure.ErrorDetails);
+                    failed.ErrorCode = failure.ErrorCode;
+                    failed.Result = new JRaw(written);
+                    failed.KeepsResultOnFailure = true;
+                    await SendExecResponse(response, failure.FailureStatusCode.Value,
+                        WithBoundParameters(failed, rawForm, execution.Parameters),
+                        requestBody, verbose, omitNulls, commandRequest);
+                    return;
+                }
+
                 if (written.Length > 0)
                 {
                     var returned = written == "null" ? null : new JRaw(written);
@@ -2481,17 +2617,17 @@ namespace Unity.Pipeline
                 var details = ErrorText(error);
                 switch (result)
                 {
-                    case CommandResult.TimedOut:
+                    case ProtocolExitCode.TimedOut:
                         await SendExecResponse(response, 504,
                             EchoIfRaw(CommandExecutionResponse.CmdTimeout(cmd, details)),
                             requestBody, verbose, omitNulls, commandRequest);
                         break;
-                    case CommandResult.InvalidArguments:
+                    case ProtocolExitCode.InvalidUsage:
                         await SendExecResponse(response, 400,
                             EchoIfRaw(CommandExecutionResponse.CmdFailure(cmd, "Parameter Validation Failed", details)),
                             requestBody, verbose, omitNulls, commandRequest);
                         break;
-                    case CommandResult.Cancelled:
+                    case ProtocolExitCode.Cancelled:
                         await SendExecResponse(response, 400,
                             EchoIfRaw(CommandExecutionResponse.CmdFailure(cmd, "Command Cancelled",
                                 details ?? "The command was cancelled before it ended.")),
@@ -2556,8 +2692,7 @@ namespace Unity.Pipeline
                 // form the caller typed: for `<group> <name>` that is both tokens, not just the
                 // group.
                 await SendExecResponse(response, 400,
-                    EchoIfRaw(CommandExecutionResponse.CmdFailure(ex.CommandName ?? cmd, "Command Not Found",
-                        ObsoleteCommandNameMessage.ForMiss(ex.CommandName, ObsoleteCommandNames) ?? ex.Message)), requestBody, verbose, omitNulls, commandRequest);
+                    EchoIfRaw(CommandExecutionResponse.CmdFailure(ex.CommandName ?? cmd, "Command Not Found", ex.Message)), requestBody, verbose, omitNulls, commandRequest);
             }
             catch (Exception ex)
             {
@@ -2705,13 +2840,22 @@ namespace Unity.Pipeline
                     var t = s.TrimStart();
                     if (t.Length > 0 && (t[0] == '{' || t[0] == '['))
                     {
-                        try { return Newtonsoft.Json.Linq.JToken.Parse(s).ToObject(targetType); }
+                        try { return ToParameterObject(Newtonsoft.Json.Linq.JToken.Parse(s), targetType); }
                         catch (Newtonsoft.Json.JsonException) { /* fall through to the direct conversion */ }
                     }
                 }
             }
 
-            return token.ToObject(targetType);
+            return ToParameterObject(token, targetType);
+        }
+
+        private static object ToParameterObject(Newtonsoft.Json.Linq.JToken token, System.Type targetType)
+        {
+            if (!StructuredInputSerializer.Applies(targetType))
+                return token.ToObject(targetType);
+
+            StructuredInputSerializer.RejectUnknownKeys(token, targetType);
+            return token.ToObject(targetType, StructuredInputSerializer.Instance);
         }
 
         /// <summary>
@@ -2982,10 +3126,20 @@ namespace Unity.Pipeline
         /// commands share is a miss that names them. Only then is a group with nothing after it listed, so a global command named
         /// like a group runs instead of answering with a listing. A group is one token: <c>animation animator add_state</c> is
         /// not <c>animation.animator add_state</c>. A miss carries what was looked up.
+        ///
+        /// <para>A shell-quoted name (<c>unity command "test run"</c>) arrives as one token holding
+        /// two words. It names the command whose full name those words are, and its arguments
+        /// start at the next token; any other quoted token keeps its old meaning, so its miss
+        /// still names what was typed.</para>
         /// </summary>
         internal static RawCommandResolution TryResolveRawCommand(IReadOnlyList<string> tokens, CommandIndex index)
         {
             var first = tokens[0];
+            var words = first?.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (words != null && words.Length == 2
+                && index.TryGetCommand(CommandInfo.ComposeFullName(words[0], words[1]), out var quoted))
+                return RawCommandResolution.ForCommand(quoted, 1);
+
             var isGroup = index.IsGroup(first);
             string fullName = null;
             if (isGroup && tokens.Count > 1)
@@ -3106,6 +3260,9 @@ namespace Unity.Pipeline
         private int FindAvailablePort()
         {
             var (basePort, maxPort) = GetPortRange();
+
+            if (PreferredPort >= basePort && PreferredPort <= maxPort && IsPortAvailable(PreferredPort))
+                return PreferredPort;
 
             for (int port = basePort; port <= maxPort; port++)
             {

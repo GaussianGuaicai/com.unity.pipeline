@@ -484,6 +484,36 @@ namespace Unity.Pipeline
             return string.Equals(slot.Name, token.Substring(0, equals), StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// The keys of a structured <c>parameters</c> object that name no parameter of
+        /// <paramref name="command"/>, as <see cref="ArgProblemKind.UnknownName"/> problems. Keys
+        /// match a parameter name exactly, the way <c>ExtractCommandParameters</c> reads them, so a
+        /// key that differs only in case is unknown too, and its suggestion names the real one.
+        /// Without this a misspelled or renamed key was dropped and the command ran on its default.
+        /// </summary>
+        internal static List<ArgProblem> FindUnknownParameters(CommandInfo command, JObject parameters)
+        {
+            var problems = new List<ArgProblem>();
+            if (parameters == null)
+                return problems;
+
+            var declared = command.Parameters;
+            foreach (var property in parameters.Properties())
+            {
+                var known = false;
+                for (var i = 0; i < declared.Count && !known; i++)
+                    known = string.Equals(declared[i].Name, property.Name, StringComparison.Ordinal);
+                if (!known)
+                    problems.Add(new ArgProblem
+                    {
+                        Kind = ArgProblemKind.UnknownName,
+                        Name = property.Name,
+                        Suggestion = SuggestParameterName(property.Name, declared),
+                    });
+            }
+            return problems;
+        }
+
         private static string SuggestParameterName(string name, IReadOnlyList<CommandParameterInfo> declared)
         {
             var names = new string[declared.Count];

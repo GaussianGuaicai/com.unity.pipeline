@@ -36,7 +36,7 @@ namespace Unity.Pipeline
     ///
     /// One invariant holds in EVERY mode: a successful reply always carries <c>result</c>, even
     /// when its value is null — a null result on success is the command's actual value (e.g. a
-    /// format="value" read of a genuinely-null field), never a droppable envelope null.
+    /// detail="value" read of a genuinely-null field), never a droppable envelope null.
     ///
     /// The two axes are deliberately separate booleans: envelope metadata and payload null fidelity
     /// are orthogonal concerns, and each combination is meaningful.
@@ -105,13 +105,14 @@ namespace Unity.Pipeline
                         case nameof(CommandExecutionResponse.Result):
                             // A null result on SUCCESS is not a redundant envelope null — it is
                             // the command's actual value (e.g. get_serialized_fields
-                            // format="value" reading a genuinely-null field), so a successful
+                            // detail="value" reading a genuinely-null field), so a successful
                             // reply always carries "result", explicitly null when null (Include
                             // also defeats the omitNulls serializer settings). On failure the
                             // result is structurally meaningless and stays omitted.
                             property.NullValueHandling = NullValueHandling.Include;
                             property.ShouldSerialize = instance =>
-                                !(instance is CommandExecutionResponse response) || response.Success;
+                                !(instance is CommandExecutionResponse response) || response.Success
+                                || response.KeepsResultOnFailure;
                             break;
                     }
                 }
@@ -184,6 +185,15 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
+        /// <see cref="SerializeResult(object, bool, bool)"/>'s JSON as a token, dates kept as strings.
+        /// </summary>
+        public static JToken ResultToToken(object result, bool verbose, bool omitNulls)
+        {
+            using (var reader = new JsonTextReader(new StringReader(SerializeResult(result, verbose, omitNulls))) { DateParseHandling = DateParseHandling.None })
+                return JToken.ReadFrom(reader);
+        }
+
+        /// <summary>
         /// The <c>result</c> of a reply, from a command's output: embedded as it is, or with its
         /// null keys dropped when <paramref name="omitNulls"/> asks for it after the output was
         /// written, as a job's poll does.
@@ -202,7 +212,8 @@ namespace Unity.Pipeline
             }
         }
 
-        static void RemoveNullProperties(JToken token)
+        /// <summary>Drops the null keys of <paramref name="token"/>'s objects, at any depth.</summary>
+        public static void RemoveNullProperties(JToken token)
         {
             switch (token)
             {

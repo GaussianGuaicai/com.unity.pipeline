@@ -7,16 +7,16 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor
 {
     /// <summary>
-    /// Draws a status HelpBox above two toggles deciding whether the Pipeline is compiled into
-    /// development and release builds, followed by RuntimePipelineConfig's fields, grouped
-    /// "Server" / "Runtime Behavior" via [Header]. The toggles are not config fields: each writes
-    /// a scripting define symbol for every installed build target, because a define is the only
-    /// thing that can keep the Pipeline's assemblies out of a player. The remaining fields are
-    /// disabled while neither toggle is on — there is nothing to configure for a server that will
-    /// not be built — and, separately, every field except maxWorkItemsPerFrame is also disabled
-    /// during Play Mode: RuntimePipelineBootstrap already loaded its own (separate) config instance
-    /// by the time this page could be edited, so changes here would silently do nothing until the
-    /// next Play session or build — same as a built Player, whose config is frozen at build time.
+    /// Draws an experimental-status warning, then a status HelpBox above two toggles deciding whether
+    /// the Pipeline is compiled into development and release builds, followed by
+    /// RuntimePipelineConfig's fields, grouped "Server" / "Runtime Behavior" via [Header]. The toggles
+    /// are not config fields: each writes a scripting define symbol for every installed build target,
+    /// because a define is the only thing that can keep the Pipeline's assemblies out of a player. The
+    /// remaining fields are disabled while neither toggle is on — there is nothing to configure for a
+    /// server that will not be built — and, separately, every field except maxWorkItemsPerFrame is also
+    /// disabled during Play Mode: RuntimePipelineBootstrap already loaded its own (separate) config
+    /// instance by the time this page could be edited, so changes here would silently do nothing until
+    /// the next Play session or build — same as a built Player, whose config is frozen at build time.
     /// maxWorkItemsPerFrame is the one exception to the Play Mode rule — RuntimePipelineDriver.Update()
     /// polls it live (see RuntimePipelineConfig.GetLiveMaxWorkItemsPerFrame), so it stays editable
     /// and takes effect immediately.
@@ -29,6 +29,10 @@ namespace Unity.Pipeline.Editor
     {
         internal const string DevelopmentToggleLabel = "Enable in Development & Profiled Builds";
         internal const string ReleaseToggleLabel = "Enable in Release Builds";
+        internal const string ExperimentalNotice =
+            "Runtime Pipeline is experimental: this workflow may change in future versions. " +
+            "It currently targets desktop (Windows, macOS, Linux) Player builds; " +
+            "other platforms are not officially supported yet.";
 
         private string m_LastWriteReport;
 
@@ -60,9 +64,11 @@ namespace Unity.Pipeline.Editor
             var inDevelopmentBuilds = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Development);
             var inReleaseBuilds = PipelineBuildSymbols.IsDefinedForActiveTarget(PipelineBuildSymbols.Release);
 
-            var status = GetStatusMessage(inDevelopmentBuilds, inReleaseBuilds);
-            EditorGUILayout.HelpBox(status.Message, status.Type);
-            EditorGUILayout.Space();
+            foreach (var notice in GetPageNotices(inDevelopmentBuilds, inReleaseBuilds))
+            {
+                EditorGUILayout.HelpBox(notice.Message, notice.Type);
+                EditorGUILayout.Space();
+            }
 
             using (new EditorGUI.DisabledScope(EditorApplication.isPlaying))
             {
@@ -189,6 +195,22 @@ namespace Unity.Pipeline.Editor
         }
 
         /// <summary>
+        /// The HelpBoxes drawn at the top of the page, in order: the experimental-status warning,
+        /// then the build status. OnInspectorGUI draws exactly this list, so a test of it is a test
+        /// of what the page shows without rendering IMGUI.
+        /// </summary>
+        /// <param name="inDevelopmentBuilds">Whether the Pipeline is compiled into development builds.</param>
+        /// <param name="inReleaseBuilds">Whether the Pipeline is compiled into release builds.</param>
+        internal static (string Message, MessageType Type)[] GetPageNotices(bool inDevelopmentBuilds, bool inReleaseBuilds)
+        {
+            return new[]
+            {
+                (ExperimentalNotice, MessageType.Warning),
+                GetStatusMessage(inDevelopmentBuilds, inReleaseBuilds),
+            };
+        }
+
+        /// <summary>
         /// Core status-message logic, factored out so it's unit-testable without rendering IMGUI.
         /// Always returns a message: an informative description of the feature when the Pipeline is
         /// in no build, and a security Warning naming the build types it will ship in otherwise,
@@ -210,11 +232,11 @@ namespace Unity.Pipeline.Editor
             {
                 return (inDevelopmentBuilds
                         ? "The Pipeline will be built into development, profiled AND release builds. A release " +
-                          "build that carries it exposes code execution and method reload over a local " +
-                          "HTTP server to anyone who can reach the machine."
+                          "build that carries it exposes code execution and method reload over a loopback " +
+                          "HTTP server to any local process that can read its descriptor file."
                         : "The Pipeline will be built into release builds. A release build that " +
-                          "carries it exposes code execution and method reload over a local HTTP server " +
-                          "to anyone who can reach the machine.",
+                          "carries it exposes code execution and method reload over a loopback HTTP server " +
+                          "to any local process that can read its descriptor file.",
                     MessageType.Warning);
             }
 

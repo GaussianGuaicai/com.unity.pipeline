@@ -227,7 +227,7 @@ namespace Unity.Pipeline.Editor.Commands.Build
                 var installed = all.Where(p => p.IsInstalled).Select(p => $"'{p.DisplayName}'").ToList();
                 error = $"Unknown platform '{platform}'. Installed platforms: " +
                         (installed.Count > 0 ? string.Join(", ", installed) : "none") +
-                        ". Call " + CommandNames.BuildListPlatforms + " with showAll=true to see every known platform.";
+                        ". Call " + CommandNames.BuildListPlatforms + " with show-all=true to see every known platform.";
                 return false;
             }
 
@@ -304,7 +304,7 @@ namespace Unity.Pipeline.Editor.Commands.Build
             if (platform == null || !ViewablePlatformIds().Any(id => string.Equals(id.ToString(), platform.Id, StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException(
                     $"'{platform?.Id}' is not a platform this editor knows, so no Build Profile can be created for it. " +
-                    "Call " + CommandNames.BuildListPlatforms + " with showAll=true for the valid platform ids.");
+                    "Call " + CommandNames.BuildListPlatforms + " with show-all=true for the valid platform ids.");
 
             try
             {

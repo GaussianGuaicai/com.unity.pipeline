@@ -128,7 +128,7 @@ namespace Unity.Pipeline
 
         internal PipelineTimeoutException(string commandName, TimeSpan timeout, bool started)
             : base(started
-                ? $"'{commandName}' did not complete within its {PipelineTimeout.Describe(timeout)} timeout. It may still be running and its effects may still land. Pass a larger --timeout (seconds), or submit it as a job."
+                ? $"'{commandName}' did not complete within its {PipelineTimeout.Describe(timeout)} timeout. It may still be running and its effects may still land. Pass a larger --timeout (seconds)."
                 : $"'{commandName}' did not start within its {PipelineTimeout.Describe(timeout)} timeout while waiting for another command to finish; it did not run.")
         {
             CommandName = commandName;

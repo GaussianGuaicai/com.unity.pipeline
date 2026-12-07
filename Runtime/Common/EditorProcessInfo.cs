@@ -32,6 +32,37 @@ namespace Unity.Pipeline
         }
 
         /// <summary>
+        /// Whether this Editor is a virtual project clone, such as a Multiplayer Play Mode virtual
+        /// player. A clone shares the main Editor's project settings, so it must not bind the HTTP
+        /// port the main Editor already owns (UUM-151576).
+        /// </summary>
+        /// <returns>True in a clone Editor.</returns>
+        internal static bool IsVirtualProjectClone()
+        {
+#if UNITY_6000_5_OR_NEWER
+            return !Unity.Multiplayer.PlayMode.CurrentPlayer.IsMainEditor;
+#else
+            return IsVirtualProjectClone(Environment.GetCommandLineArgs());
+#endif
+        }
+
+        /// <summary>
+        /// Command-line fallback for <see cref="IsVirtualProjectClone()"/> before 6000.5, where
+        /// <c>CurrentPlayer</c> throws when Multiplayer Play Mode has no player data.
+        /// </summary>
+        /// <param name="commandLineArgs">The process's command line arguments.</param>
+        /// <returns>True if <c>--virtual-project-clone</c> is one of them.</returns>
+        internal static bool IsVirtualProjectClone(string[] commandLineArgs)
+        {
+            foreach (var arg in commandLineArgs)
+            {
+                if (arg == "--virtual-project-clone")
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Whether the Editor was launched with -automated. A Unity console warning for this fact
         /// is unactionable (nobody watches the console in an agent-driven workflow) and, worse, was
         /// logged once per constructed server instance — the isolated test servers built per test

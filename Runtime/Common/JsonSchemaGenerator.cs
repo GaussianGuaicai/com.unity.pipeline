@@ -224,7 +224,7 @@ namespace Unity.Pipeline.Commands
         /// element type. <c>string</c> is intentionally excluded (it is <see cref="IEnumerable{T}"/>
         /// of char but maps to a JSON string).
         /// </summary>
-        private static bool TryGetEnumerableElementType(Type type, out Type elementType)
+        internal static bool TryGetEnumerableElementType(Type type, out Type elementType)
         {
             elementType = null;
 

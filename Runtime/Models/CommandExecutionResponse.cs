@@ -35,6 +35,22 @@ namespace Unity.Pipeline.Models
         [JsonIgnore]
         internal bool EchoCommand { get; set; }
 
+        /// <summary>
+        /// The HTTP status a failed response is answered with when the command returns it: the
+        /// envelope then fails too, with this response as its result. Null keeps the default, where
+        /// a returned failure is the result of a successful envelope.
+        /// </summary>
+        [JsonIgnore]
+        internal int? FailureStatusCode { get; set; }
+
+        /// <summary>
+        /// Whether <see cref="Result"/> is serialized although <see cref="Success"/> is false: set on
+        /// an envelope answering a <see cref="FailureStatusCode"/> failure, whose result is the
+        /// command's payload.
+        /// </summary>
+        [JsonIgnore]
+        internal bool KeepsResultOnFailure { get; set; }
+
 
         /// <summary>
         /// Result returned by the command (if any).
@@ -85,10 +101,11 @@ namespace Unity.Pipeline.Models
         /// than bailing, so a user fixing a command line sees all of its problems at once.
         /// Machine-readable rather than prose, because the <c>unity</c> CLI renders and localizes
         /// these itself; <see cref="BaseResponse.ErrorDetails"/> carries the English fallback for
-        /// clients that do not.
+        /// clients that do not. Internal, since only the server fills it: [JsonProperty] still
+        /// serializes it.
         /// </summary>
         [JsonProperty("argProblems", NullValueHandling = NullValueHandling.Ignore)]
-        public List<ArgProblem> ArgProblems { get; set; }
+        internal List<ArgProblem> ArgProblems { get; set; }
 
         /// <summary>
         /// The resolved command's catalog entry, shaped like a /api/commands <c>commands[]</c>
@@ -161,14 +178,6 @@ namespace Unity.Pipeline.Models
         /// </summary>
         [JsonProperty("busyReason", NullValueHandling = NullValueHandling.Ignore)]
         public string BusyReason { get; set; }
-
-        /// <summary>
-        /// No longer set: the server stopped reporting the dialogs that opened while a command ran.
-        /// Kept, always null and so omitted from the JSON, so the type's public members don't change.
-        /// </summary>
-        [Obsolete("No longer set; poll GET /api/dialog for the dialogs open now.")]
-        [JsonProperty("dialogsDuringExecution", NullValueHandling = NullValueHandling.Ignore)]
-        public List<object> DialogsDuringExecution { get; set; }
 
         /// <summary>
         /// Currently-open dialog(s) (see EditorDialogEvents), attached to a busy response when a

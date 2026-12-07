@@ -2,6 +2,8 @@
 
 How to run the Pipeline server inside a built Player so a client can drive it the same way it drives the Editor.
 
+> **Experimental.** The Runtime Pipeline workflow may change in future versions. It currently targets desktop (Windows, macOS, Linux) Player builds; other platforms are not officially supported yet.
+
 Two toggles in **Project Settings → Pipeline → Runtime** decide which builds contain the Pipeline:
 
 | Toggle | Build it applies to |
@@ -13,11 +15,11 @@ The toggles are independent: turning on release builds alone leaves development 
 
 Each toggle writes a scripting define symbol — `ENABLE_RUNTIME_PIPELINE_DEV` and `ENABLE_RUNTIME_PIPELINE` respectively — for every installed build target, so flipping one recompiles the project. You never need to type either symbol: the toggle is the supported way to set it.
 
-Enable release builds deliberately. Such a build carries a local HTTP server that executes commands, available to anyone who can reach the machine.
+Enable release builds deliberately. Such a build carries a loopback HTTP server that executes commands for any local process that can read its descriptor file. The build logs a warning when it includes the server.
 
 ## Configuring the runtime server
 
-The runtime server is configured entirely through **Project Settings → Pipeline → Runtime**. No GameObject or component needs to be added to any scene — `RuntimePipelineBootstrap` creates the runtime driver automatically at boot (Player start, or entering Play Mode in the Editor) whenever the Pipeline is in that build.
+The runtime server is configured entirely through **Project Settings → Pipeline → Runtime**, which **Window → Pipeline → Runtime Settings...** opens directly. No GameObject or component needs to be added to any scene — `RuntimePipelineBootstrap` creates the runtime driver automatically at boot (Player start, or entering Play Mode in the Editor) whenever the Pipeline is in that build.
 
 Entering Play Mode follows the **Enable in Development & Profiled Builds** toggle, since Play Mode stands in for a development build.
 
