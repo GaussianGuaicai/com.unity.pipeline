@@ -5,11 +5,6 @@ using UnityEditorInternal;
 
 namespace Unity.Pipeline.Editor.Commands.ProjectSettings
 {
-    /// <summary>
-    /// Get/set project tags and layers (CLI-202). Tags use the
-    /// <see cref="InternalEditorUtility"/> add/remove API; user layers (indices 8..31; 0..7 are
-    /// reserved) are assigned via the TagManager's serialized <c>layers</c> array.
-    /// </summary>
     static class TagsLayersCommands
     {
         const string Domain = "tags_layers";
@@ -21,7 +16,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         [CliGroupCommand(Group, "Read the project's tags and (named) layers.", MainThreadRequired = true, Tags = new[] { "settings/tags_layers" }, Effect = CommandEffect.ReadOnly)]
         internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Add/remove tags and assign user layer names (index 8-31). Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/tags_layers" }, Effect = CommandEffect.Destructive)]
+        [CliGroupCommand(Group, "Add/remove tags and assign user layer names (index 8-31). Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Not saved to disk until the project is saved.", MainThreadRequired = true, Tags = new[] { "settings/tags_layers" }, Effect = CommandEffect.Destructive)]
         internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Tag/layer changes to make.")] TagsLayersInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
@@ -99,7 +94,6 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                     so.ApplyModifiedProperties();
                 }
 
-                AssetDatabase.SaveAssets();
             }
 
             return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read);

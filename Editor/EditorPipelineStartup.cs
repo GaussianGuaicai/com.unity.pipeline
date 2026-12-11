@@ -4,7 +4,6 @@ using UnityEngine;
 using Unity.Pipeline.Models;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Security;
-using Unity.Pipeline.Telemetry;
 using Unity.Pipeline.Threading;
 #if UNITY_6000_5_OR_NEWER
 using Unity.Scripting.LifecycleManagement;
@@ -71,6 +70,9 @@ namespace Unity.Pipeline.Editor
         /// </summary>
         public static EditorPipelineServer Server => m_Server;
 
+        /// <summary>Whether the live server writes each command to the command log.</summary>
+        internal static bool LogsCommands => m_Server?.EditorExecutor.LogCommands == true;
+
         static PipelineServerStartup()
         {
             CodeLoadCount = SessionState.GetInt(CodeLoadCountKey, 0) + 1;
@@ -88,28 +90,16 @@ namespace Unity.Pipeline.Editor
             // Setup command discovery using TypeCache for fast Editor performance
             CommandRegistry.SetDiscovery(new TypeCacheCommandDiscovery());
 
-            // Tell a project still carrying the pre-AUTHAPI-66 settings asset, once, that it is inert.
             EditorPipelineLegacyAssetNotice.WarnOncePerSession();
 
-            // Reconcile Application.runInBackground against the recorded override state (CLI-1432).
-            // Must not depend on the server being started below (AutoStart can be false) — both the
-            // command override and the Play-mode setting apply regardless of whether the server is
-            // running. isPlayingOrWillChangePlaymode (not isPlaying) treats "on our way into Play
-            // mode" as playing too, so a domain reload mid-entry doesn't see playing=false and
-            // wrongly restore; on an ordinary fresh Editor load it is false, so this call doubles as
-            // crash recovery — an Editor that died mid-Play with the override recorded restores the
-            // project's own value here instead of leaving it stuck on.
+            // isPlayingOrWillChangePlaymode keeps a reload mid-entry from restoring; on a fresh load this
+            // also recovers a value left on by an Editor that crashed mid-Play.
             ReconcileRunInBackgroundOnLoad(EditorApplication.isPlayingOrWillChangePlaymode);
 
             var cfg = EditorPipelineConfig.Load();
             bool autoStart;
             try
             {
-                // Apply the local eval-usage telemetry config on EVERY domain reload, not only when
-                // the server starts (AUTHAPI-29): recording hooks eval itself, not the server
-                // lifecycle, so an AutoStart=false session must still honor the configured opt-outs
-                // instead of falling back to the hardcoded defaults.
-                ApplyEvalTelemetrySettings(cfg);
                 autoStart = cfg?.AutoStart ?? EditorPipelineConfig.DefaultAutoStart;
             }
             finally
@@ -127,7 +117,6 @@ namespace Unity.Pipeline.Editor
             EditorApplication.quitting += OnEditorQuitting;
             EditorApplication.wantsToQuit += OnEditorWantsToQuit;
 
-            // Handle domain reload detection
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
             AssemblyReloadEvents.afterAssemblyReload += OnAfterAssemblyReload;
         }
@@ -155,10 +144,8 @@ namespace Unity.Pipeline.Editor
         private static void MenuStartServer()
         {
             StartServer();
-            if (IsServerRunning)
-                Debug.Log($"Pipeline Server started on port {m_Server.Port}");
-            else
-                Debug.LogWarning("Pipeline Server failed to start");
+            if (!IsServerRunning)
+                PipelineLog.Warning("Pipeline Server failed to start");
         }
 
         [MenuItem("Window/Pipeline/Start Server", true, MenuPriority)]
@@ -226,35 +213,7 @@ namespace Unity.Pipeline.Editor
 
 
         /// <summary>
-        /// Apply the local eval-usage telemetry config (AUTHAPI-29). Local-only, no transmission;
-        /// disabling it stops even local recording. StoreSource is the explicit opt-in for
-        /// persisting raw eval source (off by default). Resolving the directory primes the
-        /// dataPath-derived default on the main thread, so off-main-thread readers (report_evals)
-        /// and the background record task never touch Unity APIs.
-        ///
-        /// Internal (not private): this is the ONE place that knows how to turn the authored settings
-        /// into the static telemetry config, so every push site — the domain-reload static ctor,
-        /// server start, and <see cref="EditorPipelineConfigEditor"/>'s live inspector push — calls
-        /// through here rather than re-deriving the two-field mapping independently, which would
-        /// silently drift the moment a fourth push site (or a third telemetry field) showed up.
-        /// </summary>
-        internal static void ApplyEvalTelemetrySettings(EditorPipelineConfig cfg)
-        {
-            EvalUsageTelemetry.Enabled = cfg?.EvalTelemetryEnabled ?? EditorPipelineConfig.DefaultEvalTelemetryEnabled;
-            EvalUsageTelemetry.StoreSource = cfg?.StoreEvalSource ?? EditorPipelineConfig.DefaultStoreEvalSource;
-            EvalUsageTelemetry.ResolveDirectory();
-        }
-
-        /// <summary>
-        /// Push every setting that takes effect without a restart — the watchdog, request logging
-        /// and the eval-telemetry statics — onto the live server. HttpEnabled, Port and AutoStart are
-        /// absent on purpose: they only apply at the next start.
-        ///
-        /// Both surfaces that can change these values go through here: the settings page's
-        /// interactive edits, and its reload when the file changed underneath it (a hand edit, a
-        /// second editor, or the leftover-asset notice's copy button). Reloading used to refresh
-        /// only what was displayed, leaving the running server on the old values until the next GUI
-        /// edit or restart.
+        /// HttpEnabled, Port and AutoStart are left out: they apply only at the next start.
         /// </summary>
         internal static void ApplyLiveSettings(EditorPipelineConfig cfg)
         {
@@ -263,10 +222,8 @@ namespace Unity.Pipeline.Editor
             {
                 server.WatchdogEnabled = cfg?.WatchdogEnabled ?? EditorPipelineConfig.DefaultWatchdogEnabled;
                 server.WatchdogIntervalSeconds = cfg?.WatchdogIntervalSeconds ?? EditorPipelineConfig.DefaultWatchdogIntervalSeconds;
-                server.LogRequestsResponses = cfg?.LogRequestsResponses ?? EditorPipelineConfig.DefaultLogRequestsResponses;
+                server.EditorExecutor.LogCommands = cfg?.LogRequestsResponses ?? EditorPipelineConfig.DefaultLogRequestsResponses;
             }
-
-            ApplyEvalTelemetrySettings(cfg);
         }
 
         /// <summary>
@@ -297,12 +254,10 @@ namespace Unity.Pipeline.Editor
 
                 // Self-healing watchdog: if the listener dies without a Stop() (an unexpected fault
                 // outside a domain reload), the watchdog re-opens it so the dogfood loop doesn't
-                // wedge. Must run before Start(), which arms the watchdog. Also re-applies the
-                // eval-telemetry statics on every server start, so edits made this session stick
-                // even without a domain reload (the static ctor covers the reload path).
+                // wedge. Must run before Start(), which arms the watchdog.
                 ApplyLiveSettings(cfg);
 
-                // Rotate the transaction log once per Unity session (main thread; SessionState-gated).
+                // Rotate the command log once per Unity session (main thread; SessionState-gated).
                 // The append path runs off-thread and can't touch SessionState.
                 PipelineTransactionLog.RotateForNewSession();
 
@@ -310,20 +265,16 @@ namespace Unity.Pipeline.Editor
                 if (m_Server.PortAutoAssigned)
                     SessionState.SetInt(LastAutoAssignedPortKey, m_Server.Port);
                 StartProtocolTransport();
+                PipelineLogFile.Write("Pipeline started (HTTP " +
+                    (m_Server.HttpEnabled ? "port " + m_Server.Port : "off") + ", protocol transport " +
+                    (s_ProtocolTransport != null ? "port " + s_ProtocolTransport.Port : "off") + ")");
 
-                // Restore whatever auto-tick state the user last set this session (survives the
-                // domain reload that just wiped AutoTickCommand's statics). Only a session with no
-                // prior explicit set_autotick call falls back to a default, and that default is "on"
-                // when the watchdog is enabled: the watchdog rides EditorApplication.update, but a
-                // backgrounded/idle editor stops ticking once the listener dies (no requests left to
-                // wake it) — the exact moment the watchdog must run. Keeping auto-tick on by default
-                // keeps the update loop spinning regardless of focus, which keeps both the watchdog
-                // AND the dispatcher message pump alive.
-                Commands.AutoTickCommand.RestoreFromSession(defaultEnabled: m_Server.WatchdogEnabled);
+                // The domain reload just wiped AutoTickCommand's statics; bring back the user's explicit choice.
+                Commands.AutoTickCommand.RestoreFromSession();
             }
             catch (System.Exception ex)
             {
-                Debug.LogError($"Failed to start Pipeline Server: {ex.Message}");
+                PipelineLog.Error($"Failed to start Pipeline Server: {ex.Message}");
             }
             finally
             {
@@ -349,12 +300,14 @@ namespace Unity.Pipeline.Editor
                 }
                 catch (System.Exception ex)
                 {
-                    Debug.LogWarning($"Error stopping Pipeline Server: {ex.Message}");
+                    PipelineLog.Warning($"Error stopping Pipeline Server: {ex.Message}");
                 }
                 finally
                 {
                     m_Server = null;
                 }
+
+                PipelineLogFile.Write("Pipeline stopped");
             }
 
             RefreshToolbarToggle();
@@ -377,7 +330,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (System.Exception ex)
             {
-                Debug.LogWarning($"Pipeline: Failed to start the Pipeline protocol transport: {ex.Message}");
+                PipelineLog.Warning($"Failed to start the Pipeline protocol transport: {ex.Message}");
             }
         }
 
@@ -392,7 +345,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (System.Exception ex)
             {
-                Debug.LogWarning($"Pipeline: Error stopping the Pipeline protocol transport: {ex.Message}");
+                PipelineLog.Warning($"Error stopping the Pipeline protocol transport: {ex.Message}");
             }
             finally
             {
@@ -405,9 +358,6 @@ namespace Unity.Pipeline.Editor
         /// </summary>
         private static void OnPlayModeStateChanged(PlayModeStateChange state)
         {
-            // Apply/restore Application.runInBackground for the recorded override state (CLI-1432):
-            // ExitingEditMode fires when entering Play mode (before any domain reload that causes);
-            // EnteredEditMode fires when a Play session ends.
             if (state == PlayModeStateChange.ExitingEditMode)
             {
                 // Play mode entry went ahead, so the check for a refused entry has nothing left to do. Left
@@ -419,7 +369,6 @@ namespace Unity.Pipeline.Editor
                 ApplyClientRunInBackgroundOnPlayEntry();
             else if (state == PlayModeStateChange.EnteredEditMode)
             {
-                // The Play session a client started is over, however it ended (AUTHAPI-114).
                 EndClientPlaySession();
                 RestoreCloneRunInBackground();
                 ReconcileRunInBackground(playing: false);
@@ -453,11 +402,7 @@ namespace Unity.Pipeline.Editor
         /// and the override has not been re-applied yet (see <see cref="RestoreProjectRunInBackground"/>).</summary>
         internal const string RunInBackgroundTemporarilyRestoredKey = "Unity.Pipeline.RunInBackground.TemporarilyRestored";
 
-        /// <summary>SessionState flag: a client entered Play mode (<c>editor.playmode start</c>,
-        /// <c>editor.playmode start_scenario</c>), so Run In Background is forced on until that Play
-        /// session ends (AUTHAPI-114). Survives the domain reload into Play mode; cleared on returning to
-        /// Edit mode, when the user changes Run In Background themselves, or by
-        /// <c>editor.playmode set_run_in_background</c>.</summary>
+        /// <summary>SessionState flag: Run In Background is forced on until the client's Play session ends.</summary>
         internal const string ClientPlaySessionRunInBackgroundKey = "Unity.Pipeline.RunInBackground.ClientPlaySession";
 
         internal static bool IsClientPlaySessionRunInBackground => SessionState.GetBool(ClientPlaySessionRunInBackgroundKey, false);
@@ -520,10 +465,8 @@ namespace Unity.Pipeline.Editor
                 ReconcileRunInBackground(playing: false);
         }
 
-        /// <summary>SessionState flag: a client starting this Play session asked for Run In Background
-        /// (AUTHAPI-114), whether or not the project's value was already on. While it is set, the main
-        /// project's <see cref="ClientSessionMarkerPath"/> exists so its Multiplayer Play Mode clones
-        /// apply it too.</summary>
+        /// <summary>SessionState flag: while set, <see cref="ClientSessionMarkerPath"/> exists so Multiplayer
+        /// Play Mode clones apply Run In Background too.</summary>
         internal const string ClientRunInBackgroundRequestedKey = "Unity.Pipeline.RunInBackground.ClientRequested";
 
         internal static bool IsClientRunInBackgroundRequested => SessionState.GetBool(ClientRunInBackgroundRequestedKey, false);
@@ -578,7 +521,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException)
             {
-                Debug.LogWarning($"Pipeline: could not update {ClientSessionMarkerFileName} for Multiplayer Play Mode clones: {e.Message}");
+                PipelineLog.Warning($"could not update {ClientSessionMarkerFileName} for Multiplayer Play Mode clones: {e.Message}");
             }
         }
 
@@ -633,20 +576,9 @@ namespace Unity.Pipeline.Editor
         }
 
         /// <summary>
-        /// Put the project's own Run In Background value back while the override is active, WITHOUT
-        /// clearing the override record, so nothing here looks like the override ending, and remember
-        /// that it was done (<see cref="RunInBackgroundTemporarilyRestoredKey"/>) so the next
-        /// <see cref="ReconcileRunInBackground(bool)"/> re-applies the override instead of reading the
-        /// restored value as the user's. Used before a build reads Player Settings
-        /// (<see cref="BuildProcessors.PipelineRuntimeBuildProcessor"/>), before ProjectSettings.asset
-        /// is written (<see cref="RunInBackgroundSaveGuard"/>, AUTHAPI-119) and when the Editor quits,
-        /// so the override never reaches a build or a version-controlled file.
-        ///
-        /// If the live value is already off while the override is active and nothing restored it,
-        /// the user turned it off themselves: the user wins (their value becomes the project's, the
-        /// override ends) and nothing is restored.
+        /// Restores the project's own value without ending the override, flagged so the next reconcile
+        /// re-applies it. Returns whether it restored; if the user turned it off, the override ends instead.
         /// </summary>
-        /// <returns>Whether the value was restored, i.e. whether the override needs re-applying.</returns>
         internal static bool RestoreProjectRunInBackground()
         {
             // A clone reads the main Editor's override record but doesn't own it (see ReconcileRunInBackground).
@@ -685,24 +617,8 @@ namespace Unity.Pipeline.Editor
         }
 
         /// <summary>
-        /// Reconciles <see cref="Application.runInBackground"/> against the recorded override state
-        /// (CLI-1432): a standing override from <c>editor.playmode set_run_in_background</c> (lasts until reverted
-        /// or until the Editor quits), OR the "Ensure editor runs in background in PlayMode"
-        /// project setting (<see cref="EditorPipelineConfig.RunInBackgroundInPlayMode"/>), which only
-        /// applies while <paramref name="playing"/> is true.
-        ///
-        /// Loads its own <see cref="EditorPipelineConfig"/> instance (or a default one when no
-        /// settings file exists yet), reconciles it, and saves ONLY when the override record itself
-        /// changed — so calling this on every domain reload and Play mode transition never authors a
-        /// settings file out of nothing.
-        ///
-        /// Call sites: <see cref="OnPlayModeStateChanged"/> (Play session start/end), the static
-        /// constructor (also crash recovery — an Editor that died mid-Play with the override recorded
-        /// restores the project's own value on the next load instead of leaving it stuck on), and
-        /// <see cref="BuildProcessors.PipelineRuntimeBuildProcessor"/> (re-applying the override once
-        /// a build finishes). The settings page and <c>editor.playmode set_run_in_background</c> call the
-        /// <see cref="ReconcileRunInBackground(EditorPipelineConfig, bool, out string)"/> overload
-        /// instead, against their own already-loaded config instance.
+        /// Saves only when the override record changed, so it never authors a settings file from nothing.
+        /// On load this also recovers from an Editor that crashed mid-Play.
         /// </summary>
         internal static void ReconcileRunInBackground(bool playing)
         {
@@ -837,8 +753,7 @@ namespace Unity.Pipeline.Editor
         {
             StopServer(); // Stop() shuts down the server's own dispatcher.
 
-            // Unity saves Player Settings on the way out: make sure it writes the project's own Run
-            // In Background value, not the override (AUTHAPI-119). Nothing re-applies it.
+            // Unity saves Player Settings on quit; make it write the project's own value.
             RestoreProjectRunInBackground();
         }
 
@@ -857,6 +772,9 @@ namespace Unity.Pipeline.Editor
             // Must stop before the new code loads: [InitializeOnLoad] starts the next server then.
             // CoreCLR, unlike a Mono domain unload, closes nothing of the old code, and its listener
             // would keep the port and accept requests no main-thread pump will ever serve.
+            // Keep the descriptor first: stopping withdraws the endpoints, which deletes it, and clients
+            // would report no Editor until the next domain republishes it.
+            PipelineDescriptorPublisher.Release();
             StopServer();
         }
 

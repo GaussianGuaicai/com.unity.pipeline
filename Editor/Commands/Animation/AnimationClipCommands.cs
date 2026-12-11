@@ -13,20 +13,8 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor.Commands.Animation
 {
     /// <summary>
-    /// Group A of CLI-214: author <see cref="AnimationClip"/> assets and their float curves.
-    ///
-    /// These sit on the CLI-190 authoring foundation, so:
-    /// - every agent-supplied asset path is funnelled through <see cref="ProjectPaths.Resolve"/>
-    ///   (sandboxed to the authoring root),
-    /// - an existing clip is addressed with an <see cref="ObjectRef"/> resolved by
-    ///   <see cref="ObjectResolver"/> and re-confined to the authoring root,
-    /// - destructive/overwriting operations require an explicit <c>confirm</c> argument and every
-    ///   command supports <c>dry-run</c>.
-    ///
-    /// NOTE: AnimationClip sub-object edits (curves, clip settings) are NOT covered by Unity's Undo,
-    /// so changes are persisted with <see cref="EditorUtility.SetDirty"/> + <see cref="AssetDatabase.SaveAssets"/>
-    /// rather than wrapped in an <see cref="AuthoringUndoScope"/>. Only float curves are supported in
-    /// v1 (object-reference / PPtr curves are out of scope).
+    /// Clip edits are not covered by Undo, so they are saved with SetDirty + SaveAssetIfDirty
+    /// instead of an <see cref="AuthoringUndoScope"/>.
     /// </summary>
     static class AnimationClipCommands
     {
@@ -91,7 +79,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
 
             AssetDatabase.CreateAsset(clip, normalized);
             EditorUtility.SetDirty(clip);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(clip);
             AssetDatabase.ImportAsset(normalized);
 
             var loaded = AssetDatabase.LoadMainAssetAtPath(normalized);
@@ -145,7 +133,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
             AnimationUtility.SetEditorCurve(clipAsset, binding, curve);
 
             EditorUtility.SetDirty(clipAsset);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(clipAsset);
 
             var described = ObjectResolver.Describe(clipAsset);
             if (described != null)
@@ -269,7 +257,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
 
             AnimationUtility.SetEditorCurve(clipAsset, binding, null);
             EditorUtility.SetDirty(clipAsset);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(clipAsset);
 
             cmd.Result.Write(result);
             return ExitCode.Success;

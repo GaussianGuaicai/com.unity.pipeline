@@ -8,27 +8,11 @@ using Unity.Pipeline.Models;
 using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
-#if !UNITY_6000_0_OR_NEWER
-using PhysicsMaterial = UnityEngine.PhysicMaterial;
-#endif
 
 namespace Unity.Pipeline.Editor.Commands.Assets
 {
     /// <summary>
-    /// Asset lifecycle authoring commands (CLI-191): create / import / move / copy / rename / delete
-    /// project assets. They sit on top of the CLI-190 authoring foundation, so:
-    ///
-    /// - every agent-supplied path is funnelled through <see cref="ProjectPaths.Resolve"/> (sandboxed
-    ///   to the authoring root; rejects "../" and out-of-project writes),
-    /// - results are returned as the canonical <see cref="AuthoringResult"/> envelope so an agent can
-    ///   reference the asset in a follow-up call,
-    /// - existing assets are addressed with an <see cref="ObjectRef"/> resolved by
-    ///   <see cref="ObjectResolver"/>.
-    ///
-    /// NOTE: AssetDatabase create/move/copy/rename/delete are NOT part of Unity's Undo system, so
-    /// <see cref="AuthoringUndoScope"/> would have no effect here — these operations are intentionally
-    /// not wrapped in an undo scope, and destructive/overwriting operations instead require an explicit
-    /// <c>confirm</c> argument (and support <c>dry-run</c>) so an agent cannot silently lose data.
+    /// AssetDatabase operations are not undoable, so destructive ones require <c>confirm</c> instead of an undo scope.
     /// </summary>
     static class AssetCommands
     {
@@ -67,10 +51,8 @@ namespace Unity.Pipeline.Editor.Commands.Assets
                 return ExitCode.InvalidUsage;
             }
 
-            // CLI-222: Unity 6 renamed PhysicMaterial -> PhysicsMaterial, but the on-disk asset
-            // extension is still ".physicMaterial". AssetDatabase.CreateAsset rejects a
-            // ".physicsMaterial" file ("should not be used to create a file of type 'physicsMaterial'"),
-            // so accept either spelling from the agent and normalize to the extension Unity writes.
+            // AssetDatabase.CreateAsset rejects ".physicsMaterial"; Unity 6 still writes ".physicMaterial",
+            // so accept either spelling and normalize to it.
             if (typeof(PhysicsMaterial).IsAssignableFrom(resolvedType) &&
                 normalized.EndsWith(".physicsMaterial", StringComparison.OrdinalIgnoreCase))
             {
@@ -84,8 +66,7 @@ namespace Unity.Pipeline.Editor.Commands.Assets
                 return ExitCode.InvalidUsage;
             }
 
-            // CLI-221: for a Material, resolve (and thereby validate) the shader up front so dry-run
-            // also fails fast on an unknown shader — dry-run is documented as "validate inputs".
+            // Resolved up front so dry-run also fails on an unknown shader.
             Shader materialShader = null;
             if (typeof(Material).IsAssignableFrom(resolvedType))
                 materialShader = ResolveShader(shader);
@@ -105,16 +86,12 @@ namespace Unity.Pipeline.Editor.Commands.Assets
             }
             else if (typeof(Material).IsAssignableFrom(resolvedType))
             {
-                // CLI-221: Material has no public parameterless ctor (Activator.CreateInstance produces
-                // an invalid Material with a null shader), so construct it explicitly from the shader
-                // resolved (and validated) above. The `shader` arg is Material-specific and ignored for
-                // every other type.
+                // Activator.CreateInstance would produce a Material with a null shader.
                 asset = new Material(materialShader);
             }
             else if (typeof(PhysicsMaterial).IsAssignableFrom(resolvedType))
             {
-                // CLI-222: PhysicsMaterial has a public parameterless ctor, but create it explicitly so
-                // we can stamp the documented sensible defaults rather than relying on engine defaults.
+                // Explicit so the documented defaults apply rather than the engine's.
                 asset = new PhysicsMaterial
                 {
                     dynamicFriction = 0.6f,
@@ -150,7 +127,7 @@ namespace Unity.Pipeline.Editor.Commands.Assets
                 AssetDatabase.DeleteAsset(normalized);
 
             AssetDatabase.CreateAsset(asset, normalized);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(asset);
             AssetDatabase.ImportAsset(normalized);
 
             var loaded = AssetDatabase.LoadMainAssetAtPath(normalized);
@@ -398,6 +375,21 @@ namespace Unity.Pipeline.Editor.Commands.Assets
             }
 
             cmd.Result.Write(result);
+            return ExitCode.Success;
+        }
+
+        [CliGroupCommand(Group, "Import changes made to project files on disk (AssetDatabase.Refresh). If scripts changed, a compile starts; poll " + CommandNames.ScriptRecompileStatus + " for it.", Tags = new[] { "assets/import" }, Effect = CommandEffect.Idempotent, MayReloadDomain = true)]
+        internal static ExitCode Refresh(CommandContext cmd)
+        {
+            AssetDatabase.Refresh();
+
+            // A script change starts a compile, and a successful compile reloads the domain.
+            // CompilationPipeline hooks in RecompileCommand record its progress.
+            var compiling = EditorApplication.isCompiling;
+            cmd.Result.Write(new { compiling });
+            cmd.Log.Info(compiling
+                ? "Assets refreshed; scripts are compiling. Poll " + CommandNames.ScriptRecompileStatus + " until completed."
+                : "Assets refreshed.");
             return ExitCode.Success;
         }
 
@@ -654,14 +646,6 @@ namespace Unity.Pipeline.Editor.Commands.Assets
             return $"{ProjectPaths.ProjectRoot.Replace('\\', '/')}/{projectRelative}";
         }
 
-        /// <summary>
-        /// CLI-221: resolve the shader to assign to a newly-created <see cref="Material"/>.
-        /// - An explicit <paramref name="shaderName"/> must resolve via <see cref="Shader.Find"/>;
-        ///   a miss is a clear, actionable error (no null Material / null-ref downstream).
-        /// - When omitted, default to the active render pipeline's lit shader: "Universal Render
-        ///   Pipeline/Lit" when an SRP asset is active, else built-in "Standard". If that default
-        ///   can't be found, fall back to "Standard"; if even that is missing, error clearly.
-        /// </summary>
         private static Shader ResolveShader(string shaderName)
         {
             if (!string.IsNullOrWhiteSpace(shaderName))
@@ -704,11 +688,8 @@ namespace Unity.Pipeline.Editor.Commands.Assets
             // type and rejected for another.
             typeName = typeName.Trim();
 
-            // CLI-222: in Unity 6 the type is UnityEngine.PhysicsMaterial (renamed from PhysicMaterial).
-            // A short name "PhysicsMaterial" resolves fine, but the legacy short name "PhysicMaterial"
-            // matches the obsolete forwarder/alias inconsistently across versions — normalize BOTH the
-            // current and legacy names (short or fully-qualified) to the real type up front so callers
-            // can use either spelling.
+            // The legacy name PhysicMaterial resolves inconsistently across versions, so map both names
+            // to the real type.
             if (typeName == "PhysicsMaterial" || typeName == "PhysicMaterial"
                 || typeName == "UnityEngine.PhysicsMaterial" || typeName == "UnityEngine.PhysicMaterial")
             {

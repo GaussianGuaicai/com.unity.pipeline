@@ -7,12 +7,6 @@ using UnityEditor;
 
 namespace Unity.Pipeline.Editor.Commands.Assets
 {
-    /// <summary>
-    /// Asset-folder authoring commands. Reference exemplar for the authoring foundation (CLI-190):
-    /// it validates input through the project-path sandbox (<see cref="ProjectPaths"/>) and returns
-    /// the canonical <see cref="AuthoringResult"/> envelope so an agent can reference the created
-    /// folder in follow-up calls.
-    /// </summary>
     static class FolderCommands
     {
         const string Group = "asset";
