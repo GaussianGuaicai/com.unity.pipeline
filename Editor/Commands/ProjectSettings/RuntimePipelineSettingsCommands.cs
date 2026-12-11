@@ -32,7 +32,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         [CliGroupCommand(Group, "Read Pipeline Runtime settings (enable-in-development-builds, enable-in-release-builds, port, enable-audit-logging, auto-start, max-work-items-per-frame). Reports the settings in effect, falling back to built-in defaults when none have been authored; never creates the settings file. The two toggles are reported for the active build target.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" }, Effect = CommandEffect.ReadOnly)]
         internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Change Pipeline Runtime settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Refused while in Play Mode: the running driver already loaded its own settings, so a change would silently not apply until the next Play session or build. port and max-work-items-per-frame are rejected outright if outside the same bounds the Project Settings page enforces.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" }, Effect = CommandEffect.Destructive)]
+        [CliGroupCommand(Group, "Change Pipeline Runtime settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Refused while in Play Mode: the running driver already loaded its own settings, so a change would silently not apply until the next Play session or build. port and max-work-items-per-frame are rejected outright if outside the same bounds the Project Settings page enforces.", MainThreadRequired = true, Tags = new[] { "settings/runtime_pipeline" }, Effect = CommandEffect.Destructive, MayReloadDomain = true)]
         internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Fields to change; omitted fields are left unchanged.")] RuntimePipelineSettingsInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
@@ -120,8 +120,14 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 // domain reload before issuing the next command.
                 var requiresDomainReload = developmentTargets.Length > 0 || releaseTargets.Length > 0;
 
+                // config.Save() writes its own file; define changes live in PlayerSettings, which
+                // only reach disk with the next project save. `saved` means everything is on disk.
+                var notSavedWarning = configChanged
+                    ? "Settings file written, but the build define change is not saved to disk: it is written by " +
+                      $"the next project save ({CommandNames.EditorSaveProject}, File > Save Project, or quitting the Editor)."
+                    : null;
                 return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read,
-                    requiresDomainReload: requiresDomainReload);
+                    requiresDomainReload: requiresDomainReload, saved: !requiresDomainReload, notSavedWarning: notSavedWarning);
             }
             finally
             {

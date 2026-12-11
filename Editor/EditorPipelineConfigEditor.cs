@@ -1,11 +1,7 @@
 using System.IO;
-#if UNITY_6000_0_OR_NEWER
 using Unity.Pipeline.Editor.Previews;
-#endif
 using UnityEditor;
-#if UNITY_6000_0_OR_NEWER
 using UnityEditor.Build.Profile;
-#endif
 using UnityEngine;
 
 namespace Unity.Pipeline.Editor
@@ -31,10 +27,7 @@ namespace Unity.Pipeline.Editor
         private double m_NextStatusRepaint;
 
         /// <summary>
-        /// True when the inspected object is a saved asset rather than the in-memory instance the
-        /// settings page hosts — i.e. a leftover pre-AUTHAPI-66 EditorPipelineManager.asset, which
-        /// still deserializes into this class because the rename kept the script's GUID, and would
-        /// otherwise get the full settings UI while configuring nothing.
+        /// A leftover legacy EditorPipelineManager.asset still deserializes into this class, as the rename kept its GUID.
         /// </summary>
         private bool IsLeftoverAsset => EditorUtility.IsPersistent(target);
 
@@ -78,7 +71,7 @@ namespace Unity.Pipeline.Editor
             DrawConfigFields();
             if (EditorGUI.EndChangeCheck())
             {
-                // Watchdog, request logging and the eval-telemetry statics all apply without a
+                // The watchdog and command logging apply without a
                 // restart. One shared helper owns that mapping, so this path and the settings page's
                 // external-change reload cannot drift apart.
                 PipelineServerStartup.ApplyLiveSettings(config);
@@ -110,18 +103,12 @@ namespace Unity.Pipeline.Editor
             }
 
             DrawMethodReloadWatchSection();
-#if UNITY_6000_0_OR_NEWER
             DrawScenePreviewSection();
-#endif
             // Live status is kept current by ThrottledStatusRepaint — never Repaint() from here.
         }
 
         /// <summary>
-        /// Everything a leftover pre-AUTHAPI-66 settings asset gets. Deliberately draws none of the
-        /// fields, status rows or Start/Stop controls: nothing reads this asset's values, so showing
-        /// them editable is the problem being fixed. Deletion stays behind the button rather than
-        /// happening on load — it is a file the user committed, so removing it unasked would read as
-        /// an unexplained VCS deletion and would fail on a read-only Perforce checkout.
+        /// Deletion waits for the button: the asset is a committed file, and a read-only checkout would fail.
         /// </summary>
         private void DrawLegacyAssetNotice(EditorPipelineConfig config)
         {
@@ -153,7 +140,7 @@ namespace Unity.Pipeline.Editor
                         "Replace", "Cancel"))
                 {
                     config.Save();
-                    Debug.Log($"Pipeline: copied this asset's editor settings into UserSettings/. " +
+                    PipelineLog.Info($"copied this asset's editor settings into UserSettings/. " +
                         $"'{AssetDatabase.GetAssetPath(config)}' can now be deleted.");
                     SettingsService.OpenProjectSettings(EditorPipelineSettingsProvider.SettingsPath);
                 }
@@ -196,10 +183,14 @@ namespace Unity.Pipeline.Editor
             {
                 enterChildren = false;
                 if (property.propertyPath == "m_Script" || property.propertyPath == "m_RunInBackgroundInPlayMode"
+                    || property.propertyPath == "m_LogRequestsResponses"
                     || System.Array.IndexOf(HttpServiceFields, property.propertyPath) >= 0)
                     continue;
                 EditorGUILayout.PropertyField(property, true);
             }
+
+            var logCommands = serializedObject.FindProperty("m_LogRequestsResponses");
+            EditorGUILayout.PropertyField(logCommands, new GUIContent("Log commands", logCommands.tooltip));
 
             // Drawn explicitly, with its own GUIContent, rather than left to the loop above: the
             // field's name would nicify to "Run In Background In Play Mode", but the reviewed
@@ -256,7 +247,6 @@ namespace Unity.Pipeline.Editor
             "m_AllowBrowserClients",
             "m_WatchdogEnabled",
             "m_WatchdogIntervalSeconds",
-            "m_LogRequestsResponses",
         };
 
         /// <summary>
@@ -345,7 +335,6 @@ namespace Unity.Pipeline.Editor
             }
         }
 
-#if UNITY_6000_0_OR_NEWER
         /// <summary>
         /// The Scene Preview settings asset: the build profile previews are built against and the
         /// assemblies a preview may contain. Imports depend on the asset, so changing it rebuilds previews
@@ -362,8 +351,8 @@ namespace Unity.Pipeline.Editor
             EditorGUI.BeginChangeCheck();
             var picked = (BuildProfile)EditorGUILayout.ObjectField(
                 new GUIContent("Preview Build Profile",
-                    "The build profile the preview player is built from. Its scenes decide the lighting and fog " +
-                    "modes previews are stripped for. Empty: the active build profile."),
+                    "The build profile the preview player is built from. Previews are built for its platform, and its " +
+                    "scenes decide the lighting and fog modes they are stripped for. Empty: the active build profile."),
                 profile, typeof(BuildProfile), false);
             if (EditorGUI.EndChangeCheck())
                 ScenePreviewSettings.SetBuildProfilePath(picked != null ? AssetDatabase.GetAssetPath(picked) : string.Empty);
@@ -403,7 +392,6 @@ namespace Unity.Pipeline.Editor
                     ? $"{ScenePreviewSettings.AssetPath} ({(assemblyCount > 0 ? $"{assemblyCount} preview assemblies" : "no preview assemblies: no filtering")})"
                     : "not created");
         }
-#endif
 
         private static string Ago(System.DateTime? utc)
         {

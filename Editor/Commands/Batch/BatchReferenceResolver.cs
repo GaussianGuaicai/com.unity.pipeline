@@ -1,26 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using Newtonsoft.Json.Linq;
 
 namespace Unity.Pipeline.Editor.Commands.Batch
 {
     /// <summary>
-    /// Resolves cross-operation result references in a batch operation's parameters (AUTHAPI-27).
-    ///
-    /// A string value that begins with a single <c>'$'</c> is a reference of the form
-    /// <c>"$&lt;selector&gt;"</c> or <c>"$&lt;selector&gt;.&lt;jsonPath&gt;"</c>, where
-    /// <c>&lt;selector&gt;</c> names an earlier operation by its <c>id</c> or its 0-based index and
-    /// <c>&lt;jsonPath&gt;</c> is a Newtonsoft SelectToken path into that op's result
-    /// (e.g. <c>"$0.instanceId"</c>, <c>"$createHead.components[0].instanceId"</c>). A leading
-    /// <c>"$$"</c> escapes a literal <c>'$'</c>. References are backward-only: a selector must resolve
-    /// to an operation strictly before the current one.
-    ///
-    /// References are resolved as WHOLE values (the entire string must be the reference), and the
-    /// substituted JSON token preserves its type — so a numeric <c>instanceId</c> stays a number and
-    /// deserializes into the target parameter (e.g. an <c>ObjectRef</c>) exactly as a literal would.
-    /// The walk recurses through nested objects and arrays, so a reference can appear anywhere in the
-    /// parameter tree.
+    /// Replaces whole-value <c>"$&lt;id-or-index&gt;.&lt;jsonPath&gt;"</c> references to earlier operations' results,
+    /// keeping the JSON token type; <c>"$$"</c> escapes a literal <c>'$'</c>.
     /// </summary>
     internal static class BatchReferenceResolver
     {
@@ -68,7 +54,7 @@ namespace Unity.Pipeline.Editor.Commands.Batch
             switch (node.Type)
             {
                 case JTokenType.Object:
-                    foreach (var prop in ((JObject)node).Properties().ToList())
+                    foreach (var prop in new List<JProperty>(((JObject)node).Properties()))
                     {
                         var replaced = Walk(prop.Value, currentIndex, operations, idToIndex, resultsByIndex, outcomes);
                         if (!ReferenceEquals(replaced, prop.Value))

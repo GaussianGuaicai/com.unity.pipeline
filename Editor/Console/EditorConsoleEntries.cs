@@ -39,7 +39,6 @@ namespace Unity.Pipeline.Editor.Console
 
         static readonly MethodInfo k_StartGettingEntries;
         static readonly MethodInfo k_EndGettingEntries;
-        static readonly MethodInfo k_GetCountsByType;
         static readonly MethodInfo k_GetEntryInternal;
         static readonly MethodInfo k_GetFilteringText;
         static readonly MethodInfo k_SetFilteringText;
@@ -51,7 +50,6 @@ namespace Unity.Pipeline.Editor.Console
         static readonly FieldInfo k_CallstackStartField;
 
         static bool s_Disabled;
-        static bool s_CountsDisabled;
 
         /// <summary>An entry as it stands in the Editor console.</summary>
         internal struct Entry
@@ -75,7 +73,6 @@ namespace Unity.Pipeline.Editor.Console
 
             k_StartGettingEntries = logEntries.GetMethod("StartGettingEntries", statics);
             k_EndGettingEntries = logEntries.GetMethod("EndGettingEntries", statics);
-            k_GetCountsByType = logEntries.GetMethod("GetCountsByType", statics);
             k_GetEntryInternal = logEntries.GetMethod("GetEntryInternal", statics);
             k_GetFilteringText = logEntries.GetMethod("GetFilteringText", statics);
             k_SetFilteringText = logEntries.GetMethod("SetFilteringText", statics);
@@ -177,7 +174,7 @@ namespace Unity.Pipeline.Editor.Console
             catch (Exception ex)
             {
                 s_Disabled = true;
-                Debug.LogWarning($"[Pipeline] Cannot read the Editor console store; console entries logged before capture started will not be reported: {ex.Message}");
+                PipelineLog.Warning($"Cannot read the Editor console store; console entries logged before capture started will not be reported: {ex.Message}");
                 return false;
             }
             finally
@@ -186,32 +183,6 @@ namespace Unity.Pipeline.Editor.Console
                     TryRestore(k_SetFilteringText, filter);
                 if (flagsMutated)
                     TryRestore(k_SetConsoleFlags, flags);
-            }
-        }
-
-        internal static bool TryGetCounts(out int errors, out int warnings, out int logs)
-        {
-            errors = warnings = logs = 0;
-            if (s_CountsDisabled)
-                return false;
-
-            try
-            {
-                if (k_GetCountsByType == null)
-                    throw new MissingMethodException("UnityEditor.LogEntries", "GetCountsByType");
-
-                var counts = new object[] { 0, 0, 0 };
-                k_GetCountsByType.Invoke(null, counts);
-                errors = (int)counts[0];
-                warnings = (int)counts[1];
-                logs = (int)counts[2];
-                return true;
-            }
-            catch (Exception ex)
-            {
-                s_CountsDisabled = true;
-                Debug.LogWarning($"[Pipeline] Cannot read Editor console counts; console ground truth will not be updated: {ex.Message}");
-                return false;
             }
         }
 
@@ -252,7 +223,7 @@ namespace Unity.Pipeline.Editor.Console
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[Pipeline] Failed to restore Editor console filtering state: {ex.Message}");
+                PipelineLog.Warning($"Failed to restore Editor console filtering state: {ex.Message}");
             }
         }
     }

@@ -281,7 +281,7 @@ namespace Unity.Pipeline.Console
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[Pipeline] Failed to persist console log buffer: {ex.Message}");
+                PipelineLog.Warning($"Failed to persist console log buffer: {ex.Message}");
             }
         }
 
@@ -337,7 +337,7 @@ namespace Unity.Pipeline.Console
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[Pipeline] Failed to restore console log buffer: {ex.Message}");
+                PipelineLog.Warning($"Failed to restore console log buffer: {ex.Message}");
                 return false;
             }
         }

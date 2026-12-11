@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Unity.Pipeline.Commands;
@@ -14,18 +13,7 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor.Commands.Animation
 {
     /// <summary>
-    /// Group B of CLI-214: author <see cref="AnimatorController"/> assets — layers, parameters, states
-    /// and transitions. Built on <c>UnityEditor.Animations</c>, which is part of the Editor (no extra
-    /// package), so the types are referenced directly.
-    ///
-    /// Like the animation-clip commands, paths/handles are sandbox-confined via
-    /// <see cref="ProjectPaths"/> / <see cref="ObjectResolver"/>, and every command supports
-    /// <c>dry-run</c>. Some AnimatorController API calls register Undo internally, but sub-object edits
-    /// are not reliably undoable, so changes are persisted with <see cref="EditorUtility.SetDirty"/> +
-    /// <see cref="AssetDatabase.SaveAssets"/>.
-    ///
-    /// Out of scope (v1): BlendTree authoring (assigning an EXISTING BlendTree as a state motion is
-    /// allowed), StateMachineBehaviours, sub-state machines, and humanoid/avatar configuration.
+    /// Sub-object edits are not reliably undoable, so changes are saved with SetDirty + SaveAssetIfDirty.
     /// </summary>
     static class AnimatorControllerCommands
     {
@@ -75,7 +63,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
             // CreateAnimatorControllerAtPath creates the asset on disk WITH a default "Base Layer".
             var controller = AnimatorController.CreateAnimatorControllerAtPath(normalized);
             EditorUtility.SetDirty(controller);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(controller);
 
             var loaded = AssetDatabase.LoadMainAssetAtPath(normalized);
             var result = ObjectResolver.Describe(loaded) ?? new AuthoringResult { Type = nameof(AnimatorController) };
@@ -106,7 +94,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
 
             var paramType = ParseParameterType(type);
 
-            if (ctrl.parameters.Any(p => p.name == name))
+            if (Array.Exists(ctrl.parameters, p => p.name == name))
             {
                 cmd.Log.Error($"A parameter named '{name}' already exists on '{ctrlPath}'.");
                 return ExitCode.Failed;
@@ -604,7 +592,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
                 if (string.IsNullOrWhiteSpace(modeName))
                     throw new ArgumentException($"Condition for parameter '{parameterName}' requires a 'mode'.");
 
-                var param = ctrl.parameters.FirstOrDefault(p => p.name == parameterName);
+                var param = Array.Find(ctrl.parameters, p => p.name == parameterName);
                 if (param == null)
                     throw new ArgumentException($"Condition references parameter '{parameterName}', which does not exist on the controller.");
 
@@ -799,7 +787,7 @@ namespace Unity.Pipeline.Editor.Commands.Animation
         private static void Persist(AnimatorController ctrl)
         {
             EditorUtility.SetDirty(ctrl);
-            AssetDatabase.SaveAssets();
+            AssetDatabase.SaveAssetIfDirty(ctrl);
         }
 
         private static void FillIdentity(AuthoringResult result, AnimatorController ctrl)

@@ -139,7 +139,7 @@ namespace Unity.Pipeline.Editor.Commands.GameObjects
                     break;
                 }
                 case SerializedPropertyType.ObjectReference:
-                    property.objectReferenceValue = ResolveObjectReference(value, property.name);
+                    ObjectResolver.AssignReference(property, ResolveObjectReference(value, property.name));
                     break;
                 default:
                     throw new ArgumentException(
@@ -176,9 +176,7 @@ namespace Unity.Pipeline.Editor.Commands.GameObjects
 
         private static Object ResolveObjectReference(JToken value, string propertyName)
         {
-            // An explicit null clears the reference; anything else MUST resolve — never silently no-op
-            // (a handle that doesn't resolve used to be dropped, so the command reported success while
-            // assigning nothing).
+            // Anything but an explicit null must resolve, or the call would report success while assigning nothing.
             if (value == null || value.Type == JTokenType.Null)
                 return null;
 

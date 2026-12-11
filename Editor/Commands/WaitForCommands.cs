@@ -14,20 +14,8 @@ using Unity.Scripting.LifecycleManagement;
 namespace Unity.Pipeline.Editor.Commands
 {
     /// <summary>
-    /// Server-side condition waiting (AUTHAPI-25): <c>wait_for</c> blocks until a runtime/editor
-    /// member condition holds — evaluated per editor frame on the main thread — then optionally acts
-    /// in that same frame (<c>on-met.capture</c>/<c>pause</c>). This replaces the dominant agent
-    /// anti-pattern of client-side polling loops (read a value via eval, sleep in the client, repeat),
-    /// which is slow and can miss short-lived states across client round-trips.
-    ///
-    /// The wait runs off the main thread (<c>MainThreadRequired = false</c>) and marshals each poll
-    /// onto the main thread via the server dispatcher between sleeps, so the editor itself never
-    /// freezes. BUT a synchronous wait holds the exec gate for its whole duration: <c>/api/exec</c>
-    /// serializes commands, so every other command — including one whose effect the condition is
-    /// waiting for — queues behind it until it resolves (a self-deadlock that only breaks at the
-    /// timeout). Synchronous waits are therefore only for SHORT, self-contained conditions; pass
-    /// <c>async=true</c> for anything else to get a <c>wait-id</c> back immediately and poll
-    /// <c>wait_status</c> / cancel with <c>wait_cancel</c> while other commands keep executing.
+    /// A synchronous wait holds the exec gate, so a command it waits on queues behind it until the timeout;
+    /// use <c>async=true</c> for anything but short, self-contained conditions.
     /// </summary>
 #if UNITY_6000_5_OR_NEWER
     [NoAutoStaticsCleanup]

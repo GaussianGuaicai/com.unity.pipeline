@@ -2,7 +2,6 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -211,9 +210,9 @@ namespace Unity.Pipeline.Commands
 
             var cells = Cells(record);
             if (m_Format == OutputFormat.Tsv)
-                m_Out.Write(string.Join("\t", cells.Select(EscapeTsv)) + "\n");
+                m_Out.Write(string.Join("\t", cells.ConvertAll(EscapeTsv)) + "\n");
             else if (record is JObject)
-                WriteRow(cells.Select(ToSingleLine).ToList());
+                WriteRow(cells.ConvertAll(ToSingleLine));
             else
                 WriteText(cells[0]);
             m_Records++;
@@ -224,8 +223,10 @@ namespace Unity.Pipeline.Commands
         {
             if (m_ColumnWidths == null)
             {
-                var headers = m_Columns.Select(Header).ToList();
-                m_ColumnWidths = headers.Select((header, i) => Math.Max(header.Length, cells[i].Length)).ToArray();
+                var headers = m_Columns.ConvertAll(Header);
+                m_ColumnWidths = new int[headers.Count];
+                for (var i = 0; i < headers.Count; i++)
+                    m_ColumnWidths[i] = Math.Max(headers[i].Length, cells[i].Length);
                 WriteLine(Pad(headers));
             }
 
@@ -256,13 +257,13 @@ namespace Unity.Pipeline.Commands
             CheckFields(result);
             if (m_OmitNulls)
                 ExecResponseSerializer.RemoveNullProperties(result);
-            foreach (var name in m_Fields ?? result.Properties().Select(p => p.Name).ToList())
+            foreach (var name in m_Fields ?? PropertyNames(result))
             {
                 var lines = Lines(Text(Field(result, name)));
                 WriteLine(name + ": " + lines[0]);
                 var indent = new string(' ', name.Length + 2);
-                foreach (var line in lines.Skip(1))
-                    WriteLine(indent + line);
+                for (var i = 1; i < lines.Length; i++)
+                    WriteLine(indent + lines[i]);
             }
         }
 
@@ -285,14 +286,14 @@ namespace Unity.Pipeline.Commands
         /// values: its columns leave out the fields that hold an object or a list, and naming one
         /// with <see cref="CommandRequest.FieldsOption"/> is refused.
         /// </summary>
-        /// <exception cref="ArgumentException">A tsv record, or a field it names, holds an object or a list.</exception>
+        /// <exception cref="InvalidUsageException">A tsv record, or a field it names, holds an object or a list.</exception>
         List<string> Cells(JToken record)
         {
             var tsv = m_Format == OutputFormat.Tsv;
             if (!(record is JObject fields))
             {
                 if (tsv && IsNested(record))
-                    throw new ArgumentException($"{TsvFormat} writes no nested values; pass {JsonFormat} for them.");
+                    throw new InvalidUsageException($"{TsvFormat} writes no nested values; pass {JsonFormat} for them.");
                 if (m_OmitNulls)
                     ExecResponseSerializer.RemoveNullProperties(record);
                 return new List<string> { Text(record) };
@@ -301,10 +302,17 @@ namespace Unity.Pipeline.Commands
             CheckFields(fields);
             if (m_Columns == null)
             {
-                m_Columns = m_Fields?.ToList() ?? fields.Properties()
-                    .Where(p => !tsv || !IsNested(p.Value))
-                    .Select(p => p.Name)
-                    .ToList();
+                if (m_Fields != null)
+                    m_Columns = new List<string>(m_Fields);
+                else
+                {
+                    m_Columns = new List<string>();
+                    foreach (var p in fields.Properties())
+                    {
+                        if (!tsv || !IsNested(p.Value))
+                            m_Columns.Add(p.Name);
+                    }
+                }
             }
 
             // Only once the columns are known, so a field null in the first record keeps its column.
@@ -318,7 +326,7 @@ namespace Unity.Pipeline.Commands
                 if (tsv && IsNested(value))
                 {
                     // Only a field --fields names, or one a later record nests, reaches here.
-                    throw new ArgumentException(
+                    throw new InvalidUsageException(
                         $"{TsvFormat} writes no nested values, and '{name}' holds an object or a list; pass {JsonFormat} for it.");
                 }
                 cells.Add(Text(value));
@@ -347,7 +355,7 @@ namespace Unity.Pipeline.Commands
         /// out, written as a missing value. Not checked when JSON's <see cref="CommandRequest.OmitNullsOption"/>
         /// left out the fields that are null.
         /// </summary>
-        /// <exception cref="ArgumentException">A named field isn't one of the first object's.</exception>
+        /// <exception cref="InvalidUsageException">A named field isn't one of the first object's.</exception>
         void CheckFields(JObject first)
         {
             if (m_FieldsChecked || m_Fields == null)
@@ -356,13 +364,27 @@ namespace Unity.Pipeline.Commands
             if (OmitsNullsFromTokens)
                 return;
 
-            var unknown = m_Fields.Where(name => Field(first, name) == null).ToList();
+            var unknown = new List<string>();
+            foreach (var name in m_Fields)
+            {
+                if (Field(first, name) == null)
+                    unknown.Add(name);
+            }
+
             if (unknown.Count == 0)
                 return;
-            var known = string.Join(", ", first.Properties().Select(p => p.Name));
-            throw new ArgumentException(unknown.Count == 1
+            var known = string.Join(", ", PropertyNames(first));
+            throw new InvalidUsageException(unknown.Count == 1
                 ? $"{CommandRequest.FieldsOption} names '{unknown[0]}', which isn't a field of this result. Its fields: {known}."
-                : $"{CommandRequest.FieldsOption} names {string.Join(", ", unknown.Select(n => $"'{n}'"))}, which aren't fields of this result. Its fields: {known}.");
+                : $"{CommandRequest.FieldsOption} names {string.Join(", ", unknown.ConvertAll(n => $"'{n}'"))}, which aren't fields of this result. Its fields: {known}.");
+        }
+
+        static List<string> PropertyNames(JObject fields)
+        {
+            var names = new List<string>();
+            foreach (var p in fields.Properties())
+                names.Add(p.Name);
+            return names;
         }
 
         static JToken Field(JObject fields, string name) => fields.GetValue(name, StringComparison.OrdinalIgnoreCase);
@@ -405,7 +427,9 @@ namespace Unity.Pipeline.Commands
         static string[] Lines(string value)
         {
             var lines = value.Replace("\r\n", "\n").Split('\n', '\r');
-            return lines.Length > 1 && lines[lines.Length - 1].Length == 0 ? lines.Take(lines.Length - 1).ToArray() : lines;
+            if (lines.Length > 1 && lines[lines.Length - 1].Length == 0)
+                Array.Resize(ref lines, lines.Length - 1);
+            return lines;
         }
 
         /// <summary>A value with backslashes, tabs and line breaks escaped.</summary>
