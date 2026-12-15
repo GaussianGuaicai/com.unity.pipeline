@@ -29,24 +29,25 @@ namespace Unity.Pipeline.Runtime.Commands
             {
                 case "info":
                 case "log":
-                    PipelineLog.Info($"{message}");
+                    Debug.Log($"[Pipeline] {message}");
                     logged = "info";
                     break;
 
                 case "warning":
                 case "warn":
-                    PipelineLog.Warning($"{message}");
+                    Debug.LogWarning($"[Pipeline] {message}");
                     logged = "warning";
                     break;
 
                 case "error":
                 case "err":
-                    PipelineLog.Error($"{message}");
+                    Debug.LogError($"[Pipeline] {message}");
                     logged = "error";
                     break;
 
                 default:
-                    PipelineLog.Info($"{message}");
+                    Debug.LogWarning($"[Pipeline] Unknown log level '{level}', defaulting to info: {message}");
+                    Debug.Log($"[Pipeline] {message}");
                     cmd.Log.Warning($"Unknown log level '{level}'; logged at info. Use info, warning or error.");
                     logged = "info";
                     break;

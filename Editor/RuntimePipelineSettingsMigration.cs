@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using Unity.Pipeline.Config;
 using Unity.Pipeline.Editor.BuildProcessors;
 using UnityEditor;
 using UnityEditor.Build;
+using UnityEngine;
 
 namespace Unity.Pipeline.Editor
 {
@@ -44,7 +46,7 @@ namespace Unity.Pipeline.Editor
 
         internal static void Migrate()
         {
-            Migrate(new List<NamedBuildTarget>(PipelineDefineSymbols.KnownTargets()));
+            Migrate(PipelineDefineSymbols.KnownTargets().ToList());
         }
 
         /// <summary><see cref="Migrate()"/>, carrying the defines over on the given targets only.</summary>
@@ -58,7 +60,7 @@ namespace Unity.Pipeline.Editor
                 if (!TryRead(path, out json) || IsCurrent(json))
                     return;
             }
-            else if (!AnyDefinesRelease(targets))
+            else if (!targets.Any(DefinesRelease))
             {
                 return;
             }
@@ -86,16 +88,6 @@ namespace Unity.Pipeline.Editor
             WriteMarked(path, json);
         }
 
-        private static bool AnyDefinesRelease(IReadOnlyCollection<NamedBuildTarget> targets)
-        {
-            foreach (var target in targets)
-            {
-                if (DefinesRelease(target))
-                    return true;
-            }
-            return false;
-        }
-
         private static bool DefinesRelease(NamedBuildTarget target)
         {
             return PipelineBuildSymbols.Contains(PlayerSettings.GetScriptingDefineSymbols(target), PipelineBuildSymbols.Release);
@@ -116,7 +108,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"could not read runtime settings at '{path}' to migrate it ({ex.Message}).");
+                Debug.LogWarning($"Pipeline: could not read runtime settings at '{path}' to migrate it ({ex.Message}).");
                 json = null;
                 return false;
             }
@@ -146,7 +138,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"could not write runtime settings at '{path}' after migrating it ({ex.Message}).");
+                Debug.LogWarning($"Pipeline: could not write runtime settings at '{path}' after migrating it ({ex.Message}).");
             }
         }
     }

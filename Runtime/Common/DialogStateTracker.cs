@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Unity.Pipeline
 {
@@ -52,25 +53,7 @@ namespace Unity.Pipeline
         /// </summary>
         internal List<DialogInfo> CurrentlyOpen
         {
-            get
-            {
-                lock (m_Gate)
-                {
-                    var open = new List<DialogInfo>(m_Open.Values);
-                    for (var i = 1; i < open.Count; i++)
-                    {
-                        var info = open[i];
-                        var j = i - 1;
-                        while (j >= 0 && open[j].OpenedAtUtc > info.OpenedAtUtc)
-                        {
-                            open[j + 1] = open[j];
-                            j--;
-                        }
-                        open[j + 1] = info;
-                    }
-                    return open;
-                }
-            }
+            get { lock (m_Gate) return m_Open.Values.OrderBy(e => e.OpenedAtUtc).ToList(); }
         }
 
         internal void OnShown(int id, string source, string title, string message, string[] buttons, string level, DateTime openedAtUtc)

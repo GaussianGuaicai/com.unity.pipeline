@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Unity.Pipeline.Commands;
 using UnityEditorInternal;
@@ -48,14 +49,11 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
 
             if (string.IsNullOrWhiteSpace(counters))
             {
-                var listed = new List<object>(available.Count);
-                foreach (var c in available)
-                    listed.Add(new { name = c.Name, category = c.Category, unit = UnitName(c) });
                 cmd.Result.Write(new
                 {
                     sessionId = s.Id,
                     loaded = s.LoadGeneration != generation,
-                    counters = listed
+                    counters = available.Select(c => new { name = c.Name, category = c.Category, unit = UnitName(c) }).ToList()
                 });
                 return ExitCode.Success;
             }
@@ -71,34 +69,22 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
 
             var unknown = new List<string>();
             var wanted = new List<CounterInfo>();
-            foreach (var part in counters.Split(','))
+            foreach (var requested in counters.Split(',').Select(n => n.Trim()).Where(n => n.Length > 0))
             {
-                var requested = part.Trim();
-                if (requested.Length == 0)
-                    continue;
-
-                var matches = available.FindAll(c => string.Equals(c.Name, requested, StringComparison.OrdinalIgnoreCase));
+                var matches = available.Where(c => string.Equals(c.Name, requested, StringComparison.OrdinalIgnoreCase)).ToList();
                 if (matches.Count == 0)
-                    matches = available.FindAll(c => string.Equals($"{c.Category}/{c.Name}", requested, StringComparison.OrdinalIgnoreCase));
+                    matches = available.Where(c => string.Equals($"{c.Category}/{c.Name}", requested, StringComparison.OrdinalIgnoreCase)).ToList();
 
                 if (matches.Count == 0)
                     unknown.Add(requested);
                 else
-                {
-                    foreach (var m in matches)
-                    {
-                        if (!wanted.Exists(w => w.Id == m.Id))
-                            wanted.Add(m);
-                    }
-                }
+                    wanted.AddRange(matches.Where(m => !wanted.Any(w => w.Id == m.Id)));
 
                 if (matches.Count > 1)
                     cmd.Log.Warning($"'{requested}' exists in {matches.Count} categories and all are returned. Use 'Category/Name' to pick one.");
             }
 
-            var values = new List<List<(int frame, double value)>>(wanted.Count);
-            for (var i = 0; i < wanted.Count; i++)
-                values.Add(new List<(int frame, double value)>());
+            var values = wanted.Select(_ => new List<(int frame, double value)>()).ToList();
             var skipped = 0;
             try
             {
@@ -137,9 +123,7 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
             {
                 var c = wanted[i];
                 var isTime = c.Unit == TimeUnit;
-                var series = new List<double>(values[i].Count);
-                foreach (var v in values[i])
-                    series.Add(isTime ? v.value * NsToMs : v.value);
+                var series = values[i].Select(v => isTime ? v.value * NsToMs : v.value).ToList();
                 var stats = SeriesStats.From(series)?.ToJson(isTime ? 3 : 1);
                 if (perFrame)
                 {
@@ -150,11 +134,6 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
                         cmd.Log.Warning($"Per-frame values are limited to the first {MaxPerFrameValues} frames of the range. Narrow first-frame and last-frame to see the rest.");
                     }
 
-                    var limited = LimitPerFrame(values[i]);
-                    var perFrameValues = new List<object>(limited.Count);
-                    for (var k = 0; k < limited.Count; k++)
-                        perFrameValues.Add(new { frame = limited[k].frame, value = Math.Round(series[k], 3) });
-
                     results.Add(new
                     {
                         name = c.Name,
@@ -163,7 +142,7 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
                         stats,
                         valuesTotal = series.Count,
                         valuesTruncated = truncated,
-                        values = perFrameValues
+                        values = LimitPerFrame(values[i]).Select((v, k) => new { frame = v.frame, value = Math.Round(series[k], 3) }).ToList()
                     });
                 }
                 else

@@ -1,5 +1,5 @@
-using System;
 using System.Collections.Generic;
+using System.Linq;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Models;
 using UnityEngine;
@@ -19,8 +19,9 @@ namespace Unity.Pipeline.Editor.Commands
             Effect = CommandEffect.ReadOnly)]
         internal static ExitCode ListInstances(CommandContext cmd)
         {
-            var live = ReadLiveInstances(ProjectRoot());
-            SortMainFirstThenByPort(live);
+            var live = ReadLiveInstances(ProjectRoot())
+                .OrderBy(d => d.Role == MppmInstanceInfo.RoleMain ? 0 : 1)
+                .ThenBy(d => d.Port);
             foreach (var d in live)
             {
                 cmd.Result.WriteRecord(new
@@ -37,28 +38,6 @@ namespace Unity.Pipeline.Editor.Commands
             return ExitCode.Success;
         }
 
-        // Insertion sort: stable, so instances of equal rank keep their discovery order.
-        private static void SortMainFirstThenByPort(List<EditorInstanceDescriptor> instances)
-        {
-            for (var i = 1; i < instances.Count; i++)
-            {
-                var item = instances[i];
-                var j = i;
-                while (j > 0 && CompareMainFirstThenByPort(instances[j - 1], item) > 0)
-                {
-                    instances[j] = instances[j - 1];
-                    j--;
-                }
-                instances[j] = item;
-            }
-        }
-
-        private static int CompareMainFirstThenByPort(EditorInstanceDescriptor a, EditorInstanceDescriptor b)
-        {
-            var rank = (a.Role == MppmInstanceInfo.RoleMain ? 0 : 1).CompareTo(b.Role == MppmInstanceInfo.RoleMain ? 0 : 1);
-            return rank != 0 ? rank : a.Port.CompareTo(b.Port);
-        }
-
         internal static List<EditorInstanceDescriptor> LiveInstances()
         {
             return ReadLiveInstances(ProjectRoot());
@@ -72,7 +51,8 @@ namespace Unity.Pipeline.Editor.Commands
         private static List<EditorInstanceDescriptor> ReadLiveInstances(string mainProjectPath)
         {
             return EditorInstanceDescriptor.DiscoverAll(mainProjectPath)
-                .FindAll(d => d != null && IsReachable(d) && IsWriterAlive(d));
+                .Where(d => d != null && IsReachable(d) && IsWriterAlive(d))
+                .ToList();
         }
 
         // An Editor with HTTP turned off publishes port 0 but still advertises its pipeline endpoint.
@@ -82,8 +62,8 @@ namespace Unity.Pipeline.Editor.Commands
             if (descriptor.Port > 0)
                 return true;
 
-            return descriptor.Endpoints != null && descriptor.Endpoints.Exists(e =>
-                e != null && e.TryGetValue("type", out var type) && Array.IndexOf(s_SupportedEndpointTypes, type) >= 0);
+            return descriptor.Endpoints != null && descriptor.Endpoints.Any(e =>
+                e != null && e.TryGetValue("type", out var type) && s_SupportedEndpointTypes.Contains(type));
         }
 
         static readonly string[] s_SupportedEndpointTypes = { "http", PipelineProtocolTransport.ConnectionType };

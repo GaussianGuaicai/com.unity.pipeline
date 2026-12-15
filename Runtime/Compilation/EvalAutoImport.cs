@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using Unity.Pipeline.Models;
 #if UNITY_6000_5_OR_NEWER
@@ -65,11 +66,8 @@ namespace Unity.Pipeline.Compilation
                 else if (candidates.Count > 1)
                 {
                     resolution.Ambiguous = true;
-                    var qualified = new List<string>(candidates.Count);
-                    foreach (var ns in candidates)
-                        qualified.Add(ns + "." + name);
                     diagnostic.Message += $" auto-import found it in several namespaces: " +
-                        $"{string.Join(", ", qualified)}. Add a using directive for the one you mean.";
+                        $"{string.Join(", ", candidates.Select(ns => ns + "." + name))}. Add a using directive for the one you mean.";
                 }
             }
 
@@ -90,13 +88,8 @@ namespace Unity.Pipeline.Compilation
             text = text.Trim();
             var open = text.IndexOf('<');
             name = open < 0 ? text : text.Substring(0, open).Trim();
-            if (name.Length == 0)
+            if (name.Length == 0 || !name.All(c => char.IsLetterOrDigit(c) || c == '_'))
                 return false;
-            foreach (var c in name)
-            {
-                if (!char.IsLetterOrDigit(c) && c != '_')
-                    return false;
-            }
 
             if (open >= 0)
             {

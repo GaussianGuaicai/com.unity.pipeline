@@ -1,8 +1,15 @@
+using System.Linq;
 using Unity.Pipeline.Commands;
 using UnityEngine.SceneManagement;
 
 namespace Unity.Pipeline.Editor.Commands.Baking
 {
+    /// <summary>
+    /// Shared helpers for the CLI-215 bake commands (lighting / NavMesh / occlusion). All three bakes
+    /// act on the <b>currently open scene(s)</b> — there is no per-asset target — so before triggering
+    /// any bake we verify at least one open, saved scene exists. A bake against no open/saved scene logs
+    /// <see cref="NoSceneMessage"/> and exits <see cref="ExitCode.NotFound"/>, and nothing is started.
+    /// </summary>
     internal static class BakeSceneGuard
     {
         /// <summary>The error a trigger logs, with <see cref="ExitCode.NotFound"/>, when there is no bakeable scene.</summary>
@@ -16,12 +23,7 @@ namespace Unity.Pipeline.Editor.Commands.Baking
         /// </summary>
         internal static bool HasBakeableScene()
         {
-            foreach (var s in OpenScenes())
-            {
-                if (s.isLoaded && !string.IsNullOrEmpty(s.path))
-                    return true;
-            }
-            return false;
+            return OpenScenes().Any(s => s.isLoaded && !string.IsNullOrEmpty(s.path));
         }
 
         /// <summary>Enumerate every open scene by index.</summary>

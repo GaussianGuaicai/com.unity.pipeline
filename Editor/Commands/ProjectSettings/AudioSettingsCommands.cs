@@ -6,7 +6,9 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor.Commands.ProjectSettings
 {
     /// <summary>
-    /// The AudioManager has no scripting API, so its serialized properties are edited directly.
+    /// Get/set the project Audio settings (CLI-202). The AudioManager has no scripting API, so this
+    /// reads/writes its serialized properties (global volume, rolloff scale, doppler factor) via
+    /// <see cref="ProjectSettingsAsset"/>. Properties absent in a given Unity version are skipped.
     /// </summary>
     static class AudioSettingsCommands
     {
@@ -22,7 +24,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         [CliGroupCommand(Group, "Read project Audio settings (volume, rolloff scale, doppler factor).", MainThreadRequired = true, Tags = new[] { "settings/audio" }, Effect = CommandEffect.ReadOnly)]
         internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Change project Audio settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Not saved to disk until the project is saved.", MainThreadRequired = true, Tags = new[] { "settings/audio" }, Effect = CommandEffect.Destructive)]
+        [CliGroupCommand(Group, "Change project Audio settings. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/audio" }, Effect = CommandEffect.Destructive)]
         internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Fields to change; omitted fields are left unchanged.")] AudioSettingsInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
@@ -49,6 +51,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 SetFloat(obj, RolloffProp, settings.RolloffScale);
                 SetFloat(obj, DopplerProp, settings.DopplerFactor);
                 obj.ApplyModifiedProperties();
+                AssetDatabase.SaveAssets();
             }
 
             return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read);

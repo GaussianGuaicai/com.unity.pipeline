@@ -2,12 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Security;
+using UnityEngine;
 using FrameType = Unity.Pipeline.PipelineProtocol.FrameType;
 
 namespace Unity.Pipeline
@@ -89,7 +91,7 @@ namespace Unity.Pipeline
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"The Pipeline protocol transport failed serving a connection: {ex}");
+                Debug.LogError($"Pipeline: The Pipeline protocol transport failed serving a connection: {ex}");
             }
             finally
             {
@@ -232,7 +234,7 @@ namespace Unity.Pipeline
             }
             catch (Exception ex)
             {
-                await RefuseAsync(RefusalResult(ex), DescribeRefusal(ex, request.Arguments));
+                await RefuseAsync(RefusalResult(ex), DescribeRefusal(ex));
                 return;
             }
 
@@ -375,7 +377,7 @@ namespace Unity.Pipeline
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"The Pipeline protocol transport failed reporting a command's progress: {ex}");
+                Debug.LogError($"Pipeline: The Pipeline protocol transport failed reporting a command's progress: {ex}");
             }
         }
 
@@ -462,7 +464,7 @@ namespace Unity.Pipeline
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"The Pipeline protocol transport failed reading a client's input: {ex}");
+                Debug.LogError($"Pipeline: The Pipeline protocol transport failed reading a client's input: {ex}");
             }
             finally
             {
@@ -511,15 +513,12 @@ namespace Unity.Pipeline
         /// <summary>
         /// Why the executor refused a request, as text for err: all the HTTP API's envelope says,
         /// apart from the error's class, which the exit code carries. The command's usage after
-        /// arguments that don't fit it, and the open dialogs after a refusal they caused. A missing
-        /// command's candidates as one JSON object when <paramref name="requestArguments"/> ask for JSON.
+        /// arguments that don't fit it, and the open dialogs after a refusal they caused.
         /// </summary>
-        string DescribeRefusal(Exception exception, IReadOnlyList<string> requestArguments)
+        string DescribeRefusal(Exception exception)
         {
             switch (exception)
             {
-                case CommandNotFoundException notFound when notFound.Details != null && CommandRequest.AsksForJson(requestArguments):
-                    return notFound.Details.ToString(Newtonsoft.Json.Formatting.None);
                 case CommandNotFoundException notFound:
                     return notFound.Message;
                 // The message is the problems, through DescribeArgProblems.
@@ -557,9 +556,7 @@ namespace Unity.Pipeline
                 return text.ToString();
 
             text.Append("\n\nParameters:");
-            var width = 0;
-            foreach (var parameter in command.Parameters)
-                width = Math.Max(width, parameter.Name.Length + TypeName(parameter).Length);
+            var width = command.Parameters.Max(p => p.Name.Length + TypeName(p).Length);
             foreach (var parameter in command.Parameters)
             {
                 var name = $"--{parameter.Name} <{TypeName(parameter)}>";
@@ -588,9 +585,8 @@ namespace Unity.Pipeline
             {
                 case CommandNotFoundException _:
                     return ProtocolExitCode.NotFound;
-                // Arguments that don't bind or convert, or a listing's --fields that name no field.
+                // Arguments that don't bind or convert.
                 case CommandArgumentsException _:
-                case InvalidUsageException _:
                 case ArgumentException _:
                     return ProtocolExitCode.InvalidUsage;
                 case CommandUnavailableException unavailable:

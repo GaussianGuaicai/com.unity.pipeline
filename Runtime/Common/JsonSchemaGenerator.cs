@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -29,13 +30,6 @@ namespace Unity.Pipeline.Commands
             if (command == null)
                 throw new ArgumentNullException(nameof(command));
 
-            var required = new JArray();
-            foreach (var parameter in command.Parameters)
-            {
-                if (parameter.Required)
-                    required.Add(parameter.Name);
-            }
-
             var schema = new JObject
             {
                 ["$schema"] = "http://json-schema.org/draft-07/schema#",
@@ -43,7 +37,7 @@ namespace Unity.Pipeline.Commands
                 ["title"] = command.FullName,
                 ["description"] = command.Description,
                 ["properties"] = GenerateParameterProperties(command.Parameters),
-                ["required"] = required,
+                ["required"] = new JArray(command.Parameters.Where(p => p.Required).Select(p => p.Name)),
                 ["additionalProperties"] = false
             };
 
@@ -265,16 +259,19 @@ namespace Unity.Pipeline.Commands
         /// </summary>
         private static (string type, string format) MapTypeToJsonSchema(Type csharpType)
         {
+            // Handle nullable types
             if (Nullable.GetUnderlyingType(csharpType) != null)
             {
                 csharpType = Nullable.GetUnderlyingType(csharpType);
             }
 
+            // String types
             if (csharpType == typeof(string) || csharpType == typeof(char))
             {
                 return ("string", null);
             }
 
+            // Integer types
             if (csharpType == typeof(int) || csharpType == typeof(long) ||
                 csharpType == typeof(short) || csharpType == typeof(byte) ||
                 csharpType == typeof(uint) || csharpType == typeof(ulong) ||
@@ -283,11 +280,13 @@ namespace Unity.Pipeline.Commands
                 return ("integer", null);
             }
 
+            // Number types
             if (csharpType == typeof(float) || csharpType == typeof(double) || csharpType == typeof(decimal))
             {
                 return ("number", null);
             }
 
+            // Boolean type
             if (csharpType == typeof(bool))
             {
                 return ("boolean", null);
@@ -299,16 +298,19 @@ namespace Unity.Pipeline.Commands
                 return ("string", null);
             }
 
+            // DateTime types
             if (csharpType == typeof(DateTime) || csharpType == typeof(DateTimeOffset))
             {
                 return ("string", "date-time");
             }
 
+            // Guid type
             if (csharpType == typeof(Guid))
             {
                 return ("string", "uuid");
             }
 
+            // Default to string for unknown types
             return ("string", null);
         }
 

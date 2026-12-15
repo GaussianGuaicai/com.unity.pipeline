@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using Newtonsoft.Json;
 using UnityEditor;
+using UnityEngine;
 
 namespace Unity.Pipeline.Editor.Testing
 {
@@ -37,7 +38,7 @@ namespace Unity.Pipeline.Editor.Testing
                 // End the run the way PipelineTestRunner does when resuming fails: an error status
                 // for get_test_status to report, and no request file, so later reloads stop retrying.
                 var message = $"Failed to resume tests: {ex.Message}";
-                PipelineLog.Warning($"[PipelineTestRunner] {message}");
+                Debug.LogWarning($"[PipelineTestRunner] {message}");
                 try
                 {
                     File.WriteAllText(PipelineTestRunner.TestStatusFile,
@@ -46,7 +47,7 @@ namespace Unity.Pipeline.Editor.Testing
                 }
                 catch (Exception ioEx)
                 {
-                    PipelineLog.Error($"[PipelineTestRunner] Failed to record the failed resume: {ioEx.Message}");
+                    Debug.LogError($"[PipelineTestRunner] Failed to record the failed resume: {ioEx.Message}");
                 }
             }
         }

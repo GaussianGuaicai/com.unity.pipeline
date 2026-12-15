@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using Unity.Pipeline.MethodReload;
 using UnityEditor;
 using UnityEditor.Networking.PlayerConnection;
@@ -19,9 +18,7 @@ namespace Unity.Pipeline.Editor
     /// baked would sign pushes nothing accepts, so its absence should say "build first").
     ///
     /// The session table is editor-memory only, so every domain reload empties it. Recovery is the
-    /// handshake protocol: on load we broadcast RequestHandshake (from a delayed call, which an Editor
-    /// that is not ticking may never run, so a push registers the handler itself when it has not run);
-    /// a push whose target has no session yet is
+    /// handshake protocol: on load we broadcast RequestHandshake; a push whose target has no session yet is
     /// deferred a couple of seconds while a directed RequestHandshake round-trips (see
     /// <see cref="PushOrDefer"/>) — watch-mode saves right after a script recompile keep working.
     ///
@@ -50,19 +47,10 @@ namespace Unity.Pipeline.Editor
         private const double DeferSeconds = 10.0;
 
         private static readonly Dictionary<int, Session> s_Sessions = new Dictionary<int, Session>();
-        private static readonly List<DeferredPush> s_Deferred = new List<DeferredPush>();
+        private static readonly List<(double deadline, int playerId, byte[] payload, string desc)> s_Deferred =
+            new List<(double, int, byte[], string)>();
         private static bool s_DeferPumpHooked;
         private static bool s_Registered;
-
-        private sealed class DeferredPush
-        {
-            public double Deadline;
-            public int PlayerId;
-            public byte[] Payload;
-            public string Desc;
-            public readonly TaskCompletionSource<PushAck> Completion =
-                new TaskCompletionSource<PushAck>(TaskCreationOptions.RunContinuationsAsynchronously);
-        }
 
         static PushSigner()
         {
@@ -71,7 +59,7 @@ namespace Unity.Pipeline.Editor
             AssemblyReloadEvents.beforeAssemblyReload += Unregister;
         }
 
-        internal static void RegisterAndRequestHandshakes()
+        private static void RegisterAndRequestHandshakes()
         {
             try
             {
@@ -87,15 +75,12 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"[PushReload] Could not register the push-signing handshake handler: {ex.Message}");
+                Debug.LogWarning($"[PushReload] Could not register the push-signing handshake handler: {ex.Message}");
             }
         }
 
-        internal static void Unregister()
+        private static void Unregister()
         {
-            foreach (var deferred in s_Deferred)
-                deferred.Completion.TrySetResult(new PushAck(false,
-                    $"{deferred.Desc}: the Editor reloaded its domain before player {deferred.PlayerId} answered the handshake"));
             s_Deferred.Clear();
             if (s_DeferPumpHooked)
             {
@@ -116,12 +101,12 @@ namespace Unity.Pipeline.Editor
         {
             if (!PipelineMethodReloadConnect.TryDecodeHandshake(args.data, out var version, out var fingerprint, out var nonce))
             {
-                PipelineLog.Warning($"[PushReload] Undecodable handshake from player {args.playerId} — its pushes will fail.");
+                Debug.LogWarning($"[PushReload] Undecodable handshake from player {args.playerId} — its pushes will fail.");
                 return;
             }
             if (nonce == null || nonce.Length != PushEnvelope.NonceSize)
             {
-                PipelineLog.Warning($"[PushReload] Handshake from player {args.playerId} carries a bad session nonce — its pushes will fail.");
+                Debug.LogWarning($"[PushReload] Handshake from player {args.playerId} carries a bad session nonce — its pushes will fail.");
                 return;
             }
 
@@ -143,11 +128,11 @@ namespace Unity.Pipeline.Editor
                 if (local != null && !string.IsNullOrEmpty(fingerprint) && local != fingerprint)
                     // Actionable right now — every push to this player would be rejected — so it stays
                     // a warning of its own rather than waiting for the first reload.
-                    PipelineLog.Warning($"[PushReload] {session} — MISMATCH with this machine's key {local}: rebuild the player, " +
+                    Debug.LogWarning($"[PushReload] {session} — MISMATCH with this machine's key {local}: rebuild the player, " +
                                      $"or copy Library/Pipeline/{PushSigningKey.KeyFileName} from the machine that built it.");
                 else
-                    // A player connecting is only interesting once something is pushed to it, so a
-                    // connected dev player with the watcher off does not log on every connect.
+                    // A player connecting is only interesting once something is pushed to it; a
+                    // connected dev player with the watcher off used to log this on every connect.
                     MethodReloadRegistry.NoteForFirstReload(session);
             }
 
@@ -164,8 +149,6 @@ namespace Unity.Pipeline.Editor
 
         internal static bool HasSession(int playerId) => s_Sessions.ContainsKey(playerId);
 
-        internal static bool IsRegistered => s_Registered;
-
         internal static string LocalFingerprint() =>
             PushSigningKey.TryLoad(PushSigningKey.DefaultDirectory, out var key)
                 ? PushEnvelope.Fingerprint(key)
@@ -174,20 +157,13 @@ namespace Unity.Pipeline.Editor
         /// <summary>
         /// Sign <paramref name="payload"/> for one player and send it, or — if that player's handshake
         /// has not arrived (typical right after an editor domain reload) — request one and defer the
-        /// send for up to <see cref="DeferSeconds"/>. Returns a short status for the caller's summary
-        /// line; <paramref name="ack"/> completes with the player's ack, or with why the push was not
-        /// applied. Deferred/failed details are also logged here.
+        /// send for up to a couple of seconds. Returns a short status for the caller's summary line;
+        /// deferred/failed details are also logged here.
         /// </summary>
-        internal static PushSendStatus PushOrDefer(int playerId, byte[] payload, string desc, out Task<PushAck> ack)
+        internal static PushSendStatus PushOrDefer(int playerId, byte[] payload, string desc)
         {
-            if (!s_Registered)
-                RegisterAndRequestHandshakes();
-
             if (s_Sessions.ContainsKey(playerId))
-            {
-                ack = SignAndSend(playerId, payload, desc);
-                return ack.IsCompleted ? PushSendStatus.Failed : PushSendStatus.Sent;
-            }
+                return SignAndSend(playerId, payload, desc) ? PushSendStatus.Sent : PushSendStatus.Failed;
 
             try
             {
@@ -195,18 +171,10 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"[PushReload] Could not request a handshake from player {playerId}: {ex.Message}");
+                Debug.LogWarning($"[PushReload] Could not request a handshake from player {playerId}: {ex.Message}");
             }
 
-            var deferred = new DeferredPush
-            {
-                Deadline = EditorApplication.timeSinceStartup + DeferSeconds,
-                PlayerId = playerId,
-                Payload = payload,
-                Desc = desc,
-            };
-            s_Deferred.Add(deferred);
-            ack = deferred.Completion.Task;
+            s_Deferred.Add((EditorApplication.timeSinceStartup + DeferSeconds, playerId, payload, desc));
             if (!s_DeferPumpHooked)
             {
                 EditorApplication.update += PumpDeferred;
@@ -215,30 +183,29 @@ namespace Unity.Pipeline.Editor
             return PushSendStatus.Deferred;
         }
 
-        /// <summary>The ack of the push, or an already failed one when it could not be sent.</summary>
-        private static Task<PushAck> SignAndSend(int playerId, byte[] payload, string desc)
+        private static bool SignAndSend(int playerId, byte[] payload, string desc)
         {
             var session = s_Sessions[playerId];
 
             if (!PushSigningKey.TryLoad(PushSigningKey.DefaultDirectory, out var privateKey))
             {
-                PipelineLog.Error($"[PushReload] {desc}: no push-signing key at Library/Pipeline/{PushSigningKey.KeyFileName}. " +
+                Debug.LogError($"[PushReload] {desc}: no push-signing key at Library/Pipeline/{PushSigningKey.KeyFileName}. " +
                     "It is created at build time — build the player once on this machine, or copy the key file from the machine that built it.");
-                return NotSent(desc, playerId);
+                return false;
             }
 
             var local = PushEnvelope.Fingerprint(privateKey);
             if (string.IsNullOrEmpty(session.Fingerprint))
             {
-                PipelineLog.Error($"[PushReload] {desc}: player {playerId} has no baked push key and rejects all pushes. " +
+                Debug.LogError($"[PushReload] {desc}: player {playerId} has no baked push key and rejects all pushes. " +
                     "Rebuild with the Pipeline build processor enabled (it bakes the key into RuntimePipelineBuildInfo).");
-                return NotSent(desc, playerId);
+                return false;
             }
             if (session.Fingerprint != local)
             {
-                PipelineLog.Error($"[PushReload] {desc}: player {playerId} expects key {session.Fingerprint}, this machine has {local}. " +
+                Debug.LogError($"[PushReload] {desc}: player {playerId} expects key {session.Fingerprint}, this machine has {local}. " +
                     $"Rebuild the player, or copy Library/Pipeline/{PushSigningKey.KeyFileName} from the machine that built it.");
-                return NotSent(desc, playerId);
+                return false;
             }
 
             // Strictly increasing per session; UTC-tick seeding keeps a fresh editor domain (counter
@@ -249,21 +216,17 @@ namespace Unity.Pipeline.Editor
             {
                 var envelope = PushEnvelope.Sign(privateKey, session.Nonce, session.Counter, payload);
                 EditorConnection.instance.Send(PipelineMethodReloadConnect.ApplyReloadMsg, envelope, playerId);
-                return Commands.PushReloadCommand.TrackAck(playerId, desc + $" → player {playerId}");
+                Commands.PushReloadCommand.TrackAck(desc + $" → player {playerId}");
+                return true;
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"[PushReload] {desc}: signing/sending to player {playerId} failed: {ex.Message}");
-                return NotSent(desc, playerId);
+                Debug.LogError($"[PushReload] {desc}: signing/sending to player {playerId} failed: {ex.Message}");
+                return false;
             }
         }
 
-        private static Task<PushAck> NotSent(string desc, int playerId) =>
-            Task.FromResult(new PushAck(false, $"{desc}: not sent to player {playerId} (see the Editor console)"));
-
-        private static void PumpDeferred() => PumpDeferred(EditorApplication.timeSinceStartup);
-
-        internal static void PumpDeferred(double now)
+        private static void PumpDeferred()
         {
             if (s_Deferred.Count == 0)
             {
@@ -275,29 +238,28 @@ namespace Unity.Pipeline.Editor
                 return;
             }
 
+            double now = EditorApplication.timeSinceStartup;
             // Drain in insertion (FIFO) order. The counter is assigned at send time, so sending the
             // oldest ready push first keeps the newest push on the highest counter; draining
             // newest-first would sign a later push with a lower counter and the player would then
             // apply the stale earlier override last. Rebuild the queue with the entries that were
             // neither sent nor expired, preserving their order.
-            var remaining = new List<DeferredPush>(s_Deferred.Count);
+            var remaining = new List<(double deadline, int playerId, byte[] payload, string desc)>(s_Deferred.Count);
             foreach (var entry in s_Deferred)
             {
-                if (s_Sessions.ContainsKey(entry.PlayerId))
+                var (deadline, playerId, payload, desc) = entry;
+
+                if (s_Sessions.ContainsKey(playerId))
                 {
-                    var ack = SignAndSend(entry.PlayerId, entry.Payload, entry.Desc);
-                    if (!ack.IsCompleted)
-                        PipelineLog.Info($"[PushReload] {entry.Desc}: deferred push sent to player {entry.PlayerId} (handshake arrived).");
-                    ack.ContinueWith(t => entry.Completion.TrySetResult(t.Result), TaskContinuationOptions.ExecuteSynchronously);
+                    if (SignAndSend(playerId, payload, desc))
+                        Debug.Log($"[PushReload] {desc}: deferred push sent to player {playerId} (handshake arrived).");
                     continue;
                 }
 
-                if (now >= entry.Deadline)
+                if (now >= deadline)
                 {
-                    var message = $"{entry.Desc}: no handshake from player {entry.PlayerId} within {DeferSeconds:0}s — push dropped. " +
-                        "Is the player build made with a signing-aware com.unity.pipeline package? Reconnect or restart the player and retry.";
-                    PipelineLog.Warning("[PushReload] " + message);
-                    entry.Completion.TrySetResult(new PushAck(false, message));
+                    Debug.LogWarning($"[PushReload] {desc}: no handshake from player {playerId} within {DeferSeconds:0}s — push dropped. " +
+                        "Is the player build made with a signing-aware com.unity.pipeline package? Reconnect or restart the player and retry.");
                     continue;
                 }
 
@@ -313,18 +275,5 @@ namespace Unity.Pipeline.Editor
         Sent,
         Deferred,
         Failed,
-    }
-
-    /// <summary>How a push to one player ended: applied there, or why not.</summary>
-    internal readonly struct PushAck
-    {
-        public readonly bool Applied;
-        public readonly string Message;
-
-        public PushAck(bool applied, string message)
-        {
-            Applied = applied;
-            Message = message;
-        }
     }
 }

@@ -6,7 +6,14 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor.Commands.ProjectSettings
 {
     /// <summary>
-    /// The legacy InputManager has no scripting API, so its serialized properties are edited directly.
+    /// Get/set the legacy Input Manager (CLI-202). The InputManager has no scripting API, so this
+    /// reads/writes <c>ProjectSettings/InputManager.asset</c> via serialized properties:
+    /// <c>get</c> lists the configured axis names; <c>set</c> tunes a named axis's
+    /// sensitivity/gravity/dead values.
+    ///
+    /// "Input (legacy / Input System where feasible)" per the ticket: the legacy InputManager is
+    /// always present, so it is the portable target. Projects on the new Input System package store
+    /// their config in a separate input-actions asset, which would be a follow-up.
     /// </summary>
     static class InputSettingsCommands
     {
@@ -17,7 +24,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         [CliGroupCommand(Group, "Read the legacy Input Manager axes (names and count).", MainThreadRequired = true, Tags = new[] { "settings/input" }, Effect = CommandEffect.ReadOnly)]
         internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Tune a legacy Input Manager axis (sensitivity/gravity/dead) by name. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Not saved to disk until the project is saved.", MainThreadRequired = true, Tags = new[] { "settings/input" }, Effect = CommandEffect.Destructive)]
+        [CliGroupCommand(Group, "Tune a legacy Input Manager axis (sensitivity/gravity/dead) by name. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/input" }, Effect = CommandEffect.Destructive)]
         internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Axis change. 'axis' selects the axis by name; omitted numeric fields are left unchanged.")] InputAxisInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
@@ -58,6 +65,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
                 SetFloat(ax, "gravity", settings.Gravity);
                 SetFloat(ax, "dead", settings.Dead);
                 obj.ApplyModifiedProperties();
+                AssetDatabase.SaveAssets();
             }
 
             return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read);

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -20,7 +21,21 @@ using static Unity.Pipeline.Editor.Commands.CommandFailure;
 namespace Unity.Pipeline.Editor.Commands.Scripts
 {
     /// <summary>
-    /// Still arbitrary code execution, so it shares the <c>scripts/eval</c> tag and is disabled along with eval.
+    /// The <c>run_script</c> command (AUTHAPI-26): compile a single project <c>.cs</c> file in memory
+    /// via the shared <see cref="RoslynCompilationService"/> and execute a NAMED static entry point —
+    /// with NO domain reload and NO code carried through the protocol. This formalizes the
+    /// "builder pattern": bulk construction lives in a versioned project script that is written to
+    /// disk (ideally OUTSIDE <c>Assets/</c>, so writing it triggers no asset import / domain reload)
+    /// and invoked here by name, instead of shipping escaped C# strings through <c>eval</c>.
+    ///
+    /// It composes the two halves the pipeline already had — <c>eval --file</c> (code from disk) and
+    /// <c>reload_file</c> (single-file in-memory Roslyn compile) — into one first-class command:
+    ///   - <c>ephemeral</c> (default): compile to an in-memory assembly, run the entry point, discard.
+    ///   - <c>hotpatch</c>: delegate to <c>reload_file</c>'s in-place <c>[MethodReload]</c> semantics.
+    ///
+    /// This is still arbitrary code execution — only the carrier changes (a reviewable file on disk
+    /// instead of a protocol string). It is grouped under the same <c>scripts/eval</c> tag as
+    /// <c>eval</c> so a host that disables the eval family disables this too.
     /// </summary>
     static class RunScriptCommand
     {
@@ -134,7 +149,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             var activeDefines = EditorUserBuildSettings.activeScriptCompilationDefines;
             var effectiveDefines = defines == null || defines.Length == 0
                 ? activeDefines
-                : DistinctDefines(activeDefines, defines);
+                : activeDefines.Concat(defines).Distinct().ToArray();
 
             var details = CommandExecutionContext.Current?.EvalDetails;
             var compileSw = Stopwatch.StartNew();
@@ -144,8 +159,6 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 AssemblyName = assemblyName,
                 EmitDebugInformation = emitDebug,
                 DocumentPath = fullPath,
-                // Diagnostics count raw lines from 0; this makes the file's first line `line: 1`, as in script eval.
-                LineNumberOffset = -1,
                 AdditionalAssemblyPrefixes = references,
                 PreprocessorSymbols = effectiveDefines,
                 // dry-run never executes, so don't load the emitted assembly into the domain —
@@ -179,13 +192,16 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 return ExitCode.Success;
             }
 
+            // Resolve the entry point.
             var method = ResolveEntryPoint(compilation.Assembly, entry, Path.GetFileName(fullPath), out var entryError);
             if (method == null)
                 return Fail(cmd, ExitCode.NotFound, entryError);
 
+            // Coerce JSON args to the entry point's parameter types.
             if (!TryCoerceArguments(method, args, out var callArgs, out var argError))
                 return Fail(cmd, ExitCode.InvalidUsage, argError);
 
+            // Execute.
             var execSw = Stopwatch.StartNew();
             object returnValue = null;
             try
@@ -272,7 +288,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 {
                     AssemblyName = hr.AssemblyName,
                     ExecuteMs = hr.ExecutionTimeMs ?? 0L,
-                    Diagnostics = diagnostics.ConvertAll(d => new DiagnosticInfo { Severity = "error", Message = d })
+                    Diagnostics = diagnostics.Select(d => new DiagnosticInfo { Severity = "error", Message = d }).ToList()
                 });
                 return Fail(cmd, ExitCode.Failed, message);
             }
@@ -289,7 +305,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 Result = hr.Items,
                 AssemblyName = hr.AssemblyName,
                 ExecuteMs = hr.ExecutionTimeMs ?? 0L,
-                Diagnostics = diagnostics.ConvertAll(d => new DiagnosticInfo { Severity = "warning", Message = d })
+                Diagnostics = diagnostics.Select(d => new DiagnosticInfo { Severity = "warning", Message = d }).ToList()
             });
             return ExitCode.Success;
         }
@@ -310,7 +326,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             error = null;
 
             // Skip compiler-generated types (e.g. <PrivateImplementationDetails>).
-            var types = Array.FindAll(assembly.GetTypes(), t => !t.Name.Contains("<") && !t.Name.Contains(">"));
+            var types = assembly.GetTypes().Where(t => !t.Name.Contains("<") && !t.Name.Contains(">")).ToArray();
 
             const BindingFlags AnyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
             const BindingFlags PublicStatic = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
@@ -326,7 +342,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                     var methodName = entry.Substring(lastDot + 1);
 
                     var type = assembly.GetType(typeName)
-                        ?? Array.Find(types, t => t.FullName == typeName || t.Name == typeName);
+                        ?? types.FirstOrDefault(t => t.FullName == typeName || t.Name == typeName);
                     if (type == null && typeName.IndexOf('.') >= 0)
                     {
                         // Nested types use '+' in reflection names ("Outer+Inner"), while callers
@@ -335,18 +351,19 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                         var nestedDot = typeName.LastIndexOf('.');
                         var nestedName = typeName.Substring(0, nestedDot) + "+" + typeName.Substring(nestedDot + 1);
                         type = assembly.GetType(nestedName)
-                            ?? Array.Find(types, t => t.FullName == nestedName);
+                            ?? types.FirstOrDefault(t => t.FullName == nestedName);
                     }
                     if (type == null)
                     {
-                        error = $"No type '{typeName}' in compiled file '{fileName}'. Types: [{string.Join(", ", Array.ConvertAll(types, t => t.FullName))}].";
+                        error = $"No type '{typeName}' in compiled file '{fileName}'. Types: [{string.Join(", ", types.Select(t => t.FullName))}].";
                         return null;
                     }
 
-                    var named = new List<MethodInfo>(Array.FindAll(
-                        type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static),
-                        m => m.Name == methodName && !m.IsSpecialName));
-                    var candidates = named.FindAll(m => !m.ContainsGenericParameters);
+                    var named = type
+                        .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                        .Where(m => m.Name == methodName && !m.IsSpecialName)
+                        .ToList();
+                    var candidates = named.Where(m => !m.ContainsGenericParameters).ToList();
                     if (candidates.Count == 1)
                         return candidates[0];
                     if (candidates.Count > 1)
@@ -360,8 +377,8 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                         return null;
                     }
 
-                    var instance = Array.Find(type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance),
-                        m => m.Name == methodName && !m.IsSpecialName);
+                    var instance = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                        .FirstOrDefault(m => m.Name == methodName && !m.IsSpecialName);
                     error = instance != null
                         ? $"Entry '{entry}' is an instance method; only static methods are supported in v1."
                         : $"No static method '{methodName}' on type '{type.FullName}'.";
@@ -369,8 +386,10 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 }
 
                 // Bare method name — search every type for a static method with that name.
-                var byNameAll = StaticMethods(types, AnyStatic, m => m.Name == entry && !m.IsSpecialName);
-                var byName = byNameAll.FindAll(m => !m.ContainsGenericParameters);
+                var byNameAll = types.SelectMany(t => t.GetMethods(AnyStatic))
+                    .Where(m => m.Name == entry && !m.IsSpecialName)
+                    .ToList();
+                var byName = byNameAll.Where(m => !m.ContainsGenericParameters).ToList();
                 if (byName.Count == 1)
                     return byName[0];
                 if (byName.Count == 0)
@@ -387,12 +406,16 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
 
             // No entry specified — auto-detect. Generic methods can't be invoked without type
             // arguments, so they are never entry-point candidates.
-            var publicStatic = StaticMethods(types, PublicStatic, m => !m.IsSpecialName && !m.ContainsGenericParameters);
+            var publicStatic = types.SelectMany(t => t.GetMethods(PublicStatic))
+                .Where(m => !m.IsSpecialName && !m.ContainsGenericParameters)
+                .ToList();
 
             if (publicStatic.Count == 1)
                 return publicStatic[0];
 
-            var mains = StaticMethods(types, AnyStatic, m => m.Name == "Main" && !m.IsSpecialName && !m.ContainsGenericParameters);
+            var mains = types.SelectMany(t => t.GetMethods(AnyStatic))
+                .Where(m => m.Name == "Main" && !m.IsSpecialName && !m.ContainsGenericParameters)
+                .ToList();
             if (mains.Count == 1)
                 return mains[0];
 
@@ -403,39 +426,8 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             }
 
             error = $"Ambiguous entry point in '{fileName}': {publicStatic.Count} public static methods and no unique 'Main'. " +
-                    $"Specify 'entry' as Namespace.Type.Method. Candidates: [{string.Join(", ", publicStatic.ConvertAll(m => (m.DeclaringType?.FullName ?? "?") + "." + m.Name))}].";
+                    $"Specify 'entry' as Namespace.Type.Method. Candidates: [{string.Join(", ", publicStatic.Select(m => (m.DeclaringType?.FullName ?? "?") + "." + m.Name))}].";
             return null;
-        }
-
-        private static List<MethodInfo> StaticMethods(Type[] types, BindingFlags flags, Predicate<MethodInfo> match)
-        {
-            var methods = new List<MethodInfo>();
-            foreach (var t in types)
-            {
-                foreach (var m in t.GetMethods(flags))
-                {
-                    if (match(m))
-                        methods.Add(m);
-                }
-            }
-            return methods;
-        }
-
-        private static string[] DistinctDefines(string[] first, string[] second)
-        {
-            var seen = new HashSet<string>();
-            var result = new List<string>(first.Length + second.Length);
-            foreach (var d in first)
-            {
-                if (seen.Add(d))
-                    result.Add(d);
-            }
-            foreach (var d in second)
-            {
-                if (seen.Add(d))
-                    result.Add(d);
-            }
-            return result.ToArray();
         }
 
         /// <summary>

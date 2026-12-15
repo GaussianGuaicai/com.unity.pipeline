@@ -1,13 +1,15 @@
 // Roslyn — the bundled UnityPipeline.Microsoft.CodeAnalysis* plugins — ships only to the Editor and
-// Mono desktop players (Runtime/Plugins/CodeAnalysis/*.dll.meta), so mobile, console and IL2CPP players compile this
+// desktop players (Runtime/Plugins/CodeAnalysis/*.dll.meta), so mobile/console players compile this
 // file out. The dotnet harnesses (IlInterpreter/BundledRoslyn.props) define PIPELINE_HAS_ROSLYN.
-#if UNITY_EDITOR || (UNITY_STANDALONE && !ENABLE_IL2CPP) || PIPELINE_HAS_ROSLYN
+#if UNITY_EDITOR || UNITY_STANDALONE || PIPELINE_HAS_ROSLYN
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Unity.Pipeline.Commands;
 using UnityPipeline.Microsoft.CodeAnalysis;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp.Syntax;
+using UnityEngine;
 
 namespace Unity.Pipeline.MethodReload
 {
@@ -54,22 +56,15 @@ namespace Unity.Pipeline.MethodReload
             {
                 var classSymbol = model.GetDeclaredSymbol(classDecl);
 
-                var methods = new List<MethodDeclarationSyntax>();
-                foreach (var part in SourceCodeTransformer.TypeParts(classDecl))
-                {
-                    foreach (var member in part.Members)
-                    {
-                        if (member is MethodDeclarationSyntax m)
-                            methods.Add(m);
-                    }
-                }
+                var methods = SourceCodeTransformer.TypeParts(classDecl)
+                    .SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>());
                 foreach (var method in SourceCodeTransformer.OverrideDeclarations(methods, methodBodies.Keys))
                 {
                     var methodName = method.Identifier.ValueText;
                     var seen = new HashSet<string>();
-                    foreach (var node in method.Body.DescendantNodes())
+                    foreach (var name in method.Body.DescendantNodes().OfType<SimpleNameSyntax>())
                     {
-                        if (!(node is SimpleNameSyntax name) || IsMemberName(name))
+                        if (IsMemberName(name))
                             continue;
 
                         var symbol = model.GetSymbolInfo(name).Symbol;
@@ -100,6 +95,7 @@ namespace Unity.Pipeline.MethodReload
             }
             catch (Exception ex)
             {
+                Debug.LogError($"MethodReload: Accessibility validation error: {ex.Message}");
                 return new AccessibilityValidationResult
                 {
                     IsValid = false,

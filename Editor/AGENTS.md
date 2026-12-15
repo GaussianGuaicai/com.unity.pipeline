@@ -1,0 +1,3 @@
+# Editor Integration
+
+This directory owns commands, startup, settings, and analytics. `EditorPipelineStartup.cs` starts the server; `PipelineAnalytics.cs` reports usage; `EditorPipelineConfigEditor.cs` draws Project Settings. Keep Unity 6 APIs (including `DrawScenePreviewSection()` and `UnityEditor.Build.Profile`) version-gated and use the legacy analytics adapter on Unity 2022.3. Preserve command names, payload fields, user settings, and guarded lifecycle attributes from upstream syncs. After compilation, verify the live server loaded new assemblies rather than merely responding from its old domain.

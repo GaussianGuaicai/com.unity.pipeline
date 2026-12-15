@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine;
 using Unity.Pipeline.MethodReload;
 using IlInterpreter.Interpreter;
 
@@ -90,7 +91,7 @@ namespace Unity.Pipeline.Compilation
                         .AllowNonPublicInstanceMembers(targetType);
 
                 interpreter = new IlInterpreter.Interpreter.ScriptInterpreter(
-                    binding, msg => PipelineLog.Info(msg));
+                    binding, msg => Debug.Log(msg));
                 // Lenient: a method that can't be lowered becomes a skipped stub (reported per method
                 // in the registration loop below) instead of failing the whole file's reload — so one
                 // bad method (e.g. SetupUI referencing a member missing on the running build) doesn't
@@ -99,12 +100,14 @@ namespace Unity.Pipeline.Compilation
             }
             catch (Exception ex)
             {
-                // A whole-assembly failure. Only a ScriptValidationException has an actionable message,
-                // so others name their type and log the full stack.
+                // Lenient load no longer throws for per-method lowering failures, so this is a
+                // whole-assembly failure (parse error, cctor, a genuine crash). Anything but a
+                // ScriptValidationException carries an unactionable message ("Index was outside the
+                // bounds of the array") — name the type and put the full stack in the log.
                 var detail = ex is IlInterpreter.ScriptValidationException
                     ? ex.Message
                     : $"{ex.GetType().Name}: {ex.Message} (full stack in the editor log)";
-                PipelineLog.Error($"Method reload interpreter load failed for '{typeName}': {ex}");
+                Debug.LogError($"MethodReload: interpreter load failed for '{typeName}': {ex}");
                 foreach (var m in names)
                     skipped.Add($"{m}: interpreter load failed: {detail}");
                 return registered;
@@ -297,10 +300,9 @@ namespace Unity.Pipeline.Compilation
 
         /// <summary>
         /// Resolve the override's target type the way <see cref="Register"/> does (the method-reload
-        /// registry, only populated in play mode), falling back in the editor to the types that
-        /// declare a [MethodReload] method, matched by short name (override extraction records
-        /// short names). Returns null when unknown or ambiguous; validation then runs without the
-        /// target-type overlay.
+        /// registry, only populated in play mode), falling back to a scan of the loaded user
+        /// assemblies for a unique short-name match (override extraction records short names).
+        /// Returns null when unknown or ambiguous; validation then runs without the target-type overlay.
         /// </summary>
         static Type ResolveTargetType(string typeName, IReadOnlyList<string> methodNames)
         {
@@ -308,19 +310,34 @@ namespace Unity.Pipeline.Compilation
                 MethodReloadRegistry.TryGetReloadableDeclaringType($"{typeName}.{methodNames[0]}", out var fromRegistry))
                 return fromRegistry;
 
-#if UNITY_EDITOR
+            // Skip engine/BCL assemblies ([MethodReload] target types live in user code); mirrors
+            // IlInterpreterHostBindings.IsAutoBindSkippedAssembly's classification intent.
             Type unique = null;
-            foreach (var method in UnityEditor.TypeCache.GetMethodsWithAttribute<MethodReloadAttribute>())
+            foreach (var asm in PipelineUtils.GetLoadedAssemblies())
             {
-                var t = method.DeclaringType;
-                if (t == null || t.Name != typeName) continue;
-                if (unique != null && unique != t) return null; // ambiguous — skip the overlay
-                unique = t;
+                var name = asm.GetName().Name ?? string.Empty;
+                if (name.StartsWith("Unity", StringComparison.Ordinal) ||
+                    name.StartsWith("System", StringComparison.Ordinal) ||
+                    name.StartsWith("Microsoft.", StringComparison.Ordinal) ||
+                    name.StartsWith("Mono.", StringComparison.Ordinal) ||
+                    name.StartsWith("mscorlib", StringComparison.Ordinal) ||
+                    name.StartsWith("netstandard", StringComparison.Ordinal) ||
+                    name.StartsWith("nunit.", StringComparison.Ordinal))
+                    continue;
+
+                Type[] types;
+                try { types = asm.GetTypes(); }
+                catch (System.Reflection.ReflectionTypeLoadException ex) { types = ex.Types; }
+                catch { continue; }
+
+                foreach (var t in types)
+                {
+                    if (t == null || t.Name != typeName) continue;
+                    if (unique != null && unique != t) return null; // ambiguous — skip the overlay
+                    unique = t;
+                }
             }
             return unique;
-#else
-            return null;
-#endif
         }
 
         /// <summary>Minimal <see cref="IlInterpreter.IScript"/> over the Roslyn-emitted override PE bytes.</summary>
@@ -336,7 +353,7 @@ namespace Unity.Pipeline.Compilation
             byte[] assemblyBytes, string typeName, IEnumerable<string> methodNames,
             out List<string> skipped, out List<string> warnings)
         {
-            skipped = new List<string> { "Interpreter method reload is only supported in the Editor and in development builds" };
+            skipped = new List<string> { "Interpreter method reload only supported on Desktop development builds" };
             warnings = new List<string>();
             return new List<string>();
         }
@@ -344,7 +361,7 @@ namespace Unity.Pipeline.Compilation
         public static List<string> ValidateBindingSurface(
             byte[] assemblyBytes, string typeName, IReadOnlyList<string> methodNames, out string note)
         {
-            note = "Binding validation is only supported in the Editor and in development builds";
+            note = "Binding validation only supported in the editor and Desktop development builds";
             return new List<string>();
         }
 #endif

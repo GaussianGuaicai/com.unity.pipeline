@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Newtonsoft.Json;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Telemetry;
@@ -66,7 +67,43 @@ namespace Unity.Pipeline.Editor
         /// <summary>
         /// The send call, indirected so tests can capture events instead of shipping them.
         /// </summary>
+#if UNITY_6000_0_OR_NEWER
         internal static Action<IAnalytic> s_Send = analytic => EditorAnalytics.SendAnalytic(analytic);
+#else
+        internal interface IAnalytic
+        {
+            public interface IData { }
+            bool TryGatherData(out IData data, out Exception error);
+        }
+
+        internal static Action<IAnalytic> s_Send = SendLegacyAnalytic;
+        private static readonly HashSet<string> s_RegisteredEvents = new HashSet<string>();
+
+        private static void SendLegacyAnalytic(IAnalytic analytic)
+        {
+            if (!EditorAnalytics.enabled || !analytic.TryGatherData(out var data, out _))
+                return;
+
+            var eventName = analytic is SessionStartedAnalytic ? SessionStartedEventName
+                : analytic is CommandExecutedAnalytic ? CommandExecutedEventName
+                : SessionStoppedEventName;
+            if (!s_RegisteredEvents.Contains(eventName))
+            {
+                var limit = analytic is CommandExecutedAnalytic ? CommandEventsPerHour : SessionEventsPerHour;
+                var registration = EditorAnalytics.RegisterEventWithLimit(eventName, limit, MaxElements, VendorKey);
+                if (registration != AnalyticsResult.Ok)
+                {
+                    Debug.LogWarning($"[Pipeline] Cannot register analytics event '{eventName}': {registration}");
+                    return;
+                }
+                s_RegisteredEvents.Add(eventName);
+            }
+
+            var result = EditorAnalytics.SendEventWithLimit(eventName, data);
+            if (result != AnalyticsResult.Ok)
+                Debug.LogWarning($"[Pipeline] Cannot send analytics event '{eventName}': {result}");
+        }
+#endif
 
         private const int RecentEventCapacity = 5;
         private static readonly Queue<SentEvent> s_RecentEvents = new Queue<SentEvent>();
@@ -209,7 +246,7 @@ namespace Unity.Pipeline.Editor
             catch (Exception ex)
             {
                 // Reporting must never break request handling.
-                PipelineLog.Warning($"Pipeline analytics failed to report a command: {ex.Message}");
+                Debug.LogWarning($"Pipeline analytics failed to report a command: {ex.Message}");
             }
         }
 
@@ -238,7 +275,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Pipeline analytics failed to report the session end: {ex.Message}");
+                Debug.LogWarning($"Pipeline analytics failed to report the session end: {ex.Message}");
             }
         }
 
@@ -281,7 +318,8 @@ namespace Unity.Pipeline.Editor
         /// Whether the snippet this eval ran touches an API that an existing command already covers
         /// — the "you did not need eval for this" signal.
         ///
-        /// Fingerprint the body, look each fingerprint up in the curated
+        /// Same judgement the report_evals command makes, on one invocation instead of the whole log:
+        /// fingerprint the body, look each fingerprint up in the curated
         /// <see cref="EvalCoverageMap"/>, and count it only if the command it names is actually in the
         /// live catalog. The map is a hint layer, so a false here means "no mapped-and-present
         /// command", not "no command could ever cover this".
@@ -304,9 +342,7 @@ namespace Unity.Pipeline.Editor
             if (fingerprints == null || fingerprints.Count == 0)
                 return false;
 
-            var available = new HashSet<string>();
-            foreach (var discovered in CommandRegistry.DiscoverCommands())
-                available.Add(discovered.FullName);
+            var available = new HashSet<string>(CommandRegistry.DiscoverCommands().Select(c => c.FullName));
             foreach (var fingerprint in fingerprints)
             {
                 if (EvalCoverageMap.Default.TryGetValue(fingerprint, out var mapped) && available.Contains(mapped))
@@ -421,8 +457,10 @@ namespace Unity.Pipeline.Editor
             public long sessionDuration;
         }
 
+#if UNITY_6000_0_OR_NEWER
         [AnalyticInfo(eventName: SessionStartedEventName, vendorKey: VendorKey,
             maxEventsPerHour: SessionEventsPerHour, maxNumberOfElements: MaxElements)]
+#endif
         internal class SessionStartedAnalytic : IAnalytic
         {
             private readonly SessionStartedData m_Data;
@@ -437,8 +475,10 @@ namespace Unity.Pipeline.Editor
             }
         }
 
+#if UNITY_6000_0_OR_NEWER
         [AnalyticInfo(eventName: CommandExecutedEventName, vendorKey: VendorKey,
             maxEventsPerHour: CommandEventsPerHour, maxNumberOfElements: MaxElements)]
+#endif
         internal class CommandExecutedAnalytic : IAnalytic
         {
             private readonly CommandExecutedData m_Data;
@@ -453,8 +493,10 @@ namespace Unity.Pipeline.Editor
             }
         }
 
+#if UNITY_6000_0_OR_NEWER
         [AnalyticInfo(eventName: SessionStoppedEventName, vendorKey: VendorKey,
             maxEventsPerHour: SessionEventsPerHour, maxNumberOfElements: MaxElements)]
+#endif
         internal class SessionStoppedAnalytic : IAnalytic
         {
             private readonly SessionStoppedData m_Data;

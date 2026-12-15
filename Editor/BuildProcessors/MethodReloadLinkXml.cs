@@ -76,12 +76,12 @@ namespace Unity.Pipeline.Editor.BuildProcessors
             if (recorded != null && recorded != target)
             {
                 var stats = Generate();
-                PipelineLog.Info($"regenerated the method-reload link.xml ({FileRelativePath}) for {target}; it was " +
+                Debug.Log($"Pipeline: regenerated the method-reload link.xml ({FileRelativePath}) for {target}; it was " +
                     $"generated with {recorded} as the active build target — {stats}");
             }
             else
             {
-                PipelineLog.Info($"including the on-demand method-reload link.xml ({FileRelativePath}, " +
+                Debug.Log($"Pipeline: including the on-demand method-reload link.xml ({FileRelativePath}, " +
                     $"generated {File.GetLastWriteTimeUtc(AbsolutePath):u}). Regenerate it from Project Settings > " +
                     "Pipeline > Runtime > Method Reload after larger code changes.");
             }
@@ -184,22 +184,15 @@ namespace Unity.Pipeline.Editor.BuildProcessors
             // are dependencies, not code a reloaded body extends, so only game assemblies get every
             // type enumerated below.
             var playerAssemblyNames = new HashSet<string>(StringComparer.Ordinal);
-            var userPlayerOutputPaths = new List<string>();
+            var userPlayerAssemblies = new List<UnityEditor.Compilation.Assembly>();
             var userAssemblyNames = new HashSet<string>(StringComparer.Ordinal);
-            void AddPlayerAssembly(string name, string[] sourceFiles, string outputPath)
-            {
-                playerAssemblyNames.Add(name);
-                if (!IsUserAssembly(sourceFiles)) return;
-                userPlayerOutputPaths.Add(outputPath);
-                userAssemblyNames.Add(name);
-            }
-#if PIPELINE_HAS_GET_PROJECTS
-            foreach (var project in CompilationPipeline.GetProjects(ProjectTarget.PlayerWithTestAssemblies))
-                AddPlayerAssembly(project.name, project.sourceFileRelativePaths, project.outputPath);
-#else
             foreach (var asm in CompilationPipeline.GetAssemblies(AssembliesType.Player))
-                AddPlayerAssembly(asm.name, asm.sourceFiles, asm.outputPath);
-#endif
+            {
+                playerAssemblyNames.Add(asm.name);
+                if (!IsUserAssembly(asm)) continue;
+                userPlayerAssemblies.Add(asm);
+                userAssemblyNames.Add(asm.name);
+            }
 
             // 3. [MethodReload] targets in any player assembly — a package component is as much a reload
             //    target as a game one, and its private fields must survive for the reflection walk.
@@ -212,18 +205,18 @@ namespace Unity.Pipeline.Editor.BuildProcessors
             // 4. Referenced engine/package types + own types, straight from metadata.
             var referencedAssemblies = new HashSet<string>(StringComparer.Ordinal);
             var userAssemblies = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var outputPath in userPlayerOutputPaths)
+            foreach (var asm in userPlayerAssemblies)
             {
-                if (string.IsNullOrEmpty(outputPath) || !File.Exists(outputPath))
+                if (string.IsNullOrEmpty(asm.outputPath) || !File.Exists(asm.outputPath))
                     continue;
                 PlayerAssemblyMetadataWalk.Scan scan;
                 try
                 {
-                    scan = PlayerAssemblyMetadataWalk.Read(outputPath);
+                    scan = PlayerAssemblyMetadataWalk.Read(asm.outputPath);
                 }
                 catch (Exception ex)
                 {
-                    PipelineLog.Warning($"could not read '{outputPath}' for the method-reload link.xml: {ex.Message}");
+                    Debug.LogWarning($"Pipeline: could not read '{asm.outputPath}' for the method-reload link.xml: {ex.Message}");
                     continue;
                 }
                 if (scan == null) continue;
@@ -276,8 +269,9 @@ namespace Unity.Pipeline.Editor.BuildProcessors
 
         // Game code lives under Assets/; anything compiled from Packages/ (including this package's
         // own runtime assemblies) is a dependency, not something a reloaded body extends.
-        static bool IsUserAssembly(string[] sources)
+        static bool IsUserAssembly(UnityEditor.Compilation.Assembly asm)
         {
+            var sources = asm.sourceFiles;
             if (sources == null || sources.Length == 0) return false;
             foreach (var s in sources)
                 if (s.StartsWith("Assets/", StringComparison.Ordinal)) return true;
@@ -301,7 +295,7 @@ namespace Unity.Pipeline.Editor.BuildProcessors
             // Preserve the open definition for constructed generics (a closed-generic fullname is
             // assembly-qualified and won't match in link.xml).
             var def = t.IsGenericType && !t.IsGenericTypeDefinition ? t.GetGenericTypeDefinition() : t;
-            var asm = PipelineUtils.GetAssemblyName(def.Assembly);
+            var asm = def.Assembly.GetName().Name;
             var full = def.FullName;
             if (string.IsNullOrEmpty(asm) || string.IsNullOrEmpty(full)) return false;
             return Add(byAssembly, asm, full.Replace('+', '/'));
@@ -322,7 +316,7 @@ namespace Unity.Pipeline.Editor.BuildProcessors
         internal static IEnumerable<Type> SelectReloadTargets(IEnumerable<Type> candidates, ISet<string> playerAssemblyNames)
         {
             foreach (var t in candidates)
-                if (playerAssemblyNames.Contains(PipelineUtils.GetAssemblyName(t.Assembly)))
+                if (playerAssemblyNames.Contains(t.Assembly.GetName().Name))
                     yield return t;
         }
 
@@ -334,7 +328,7 @@ namespace Unity.Pipeline.Editor.BuildProcessors
         {
             const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic
                 | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
-            var pipeline = PipelineUtils.GetAssemblyName(typeof(MethodReloadAttribute).Assembly);
+            var pipeline = typeof(MethodReloadAttribute).Assembly.GetName().Name;
             var results = new List<Type>();
             foreach (var asm in PipelineUtils.GetLoadedAssemblies())
             {

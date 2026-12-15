@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using System.Linq;
 using Unity.Pipeline.Commands;
 
 namespace Unity.Pipeline.Editor.Commands.Profiling
@@ -47,10 +47,6 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
             if (threads == null)
                 return error.Report(cmd);
 
-            var threadEntries = new List<object>(threads.Count);
-            foreach (var t in threads)
-                threadEntries.Add(new { index = t.Index, name = t.Name, group = t.Group });
-
             cmd.Result.Write(new
             {
                 sessionId = session.Id,
@@ -58,7 +54,7 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
                 loaded,
                 captureKind = isEditor ? "editor" : "player",
                 frameRange = new { first = session.First, last = session.Last, count = session.FrameCount },
-                threads = threadEntries,
+                threads = threads.Select(t => new { index = t.Index, name = t.Name, group = t.Group }).ToList(),
                 markerDescriptions = MarkerDescriptions.Available
             });
             return ExitCode.Success;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Newtonsoft.Json.Linq;
+using UnityEngine;
 
 namespace Unity.Pipeline.Commands
 {
@@ -23,40 +24,14 @@ namespace Unity.Pipeline.Commands
         /// <inheritdoc/>
         public CommandExecution Execute(CommandRequest request)
         {
-            try
-            {
-                var command = Bind(request, out var parameters, out var listedGroup);
-                if (listedGroup != null)
-                    return List(listedGroup, request);
-                Refuse(command);
+            var command = Bind(request, out var parameters, out var listedGroup);
+            if (listedGroup != null)
+                return List(listedGroup, request);
+            Refuse(command);
 
-                var converted = Convert(command, parameters);
-                if (CaptureOutput)
-                    request.CaptureOutput(MaxCapturedChars);
-                return m_Queue.Enqueue(command, ToValues(parameters), converted, request);
-            }
-            catch (Exception ex) when (request != null)
-            {
-                OnCommandRefused(request, ex);
-                throw;
-            }
+            var converted = Convert(command, parameters);
+            return m_Queue.Enqueue(command, ToValues(parameters), converted, request);
         }
-
-        /// <summary>The most a request's <see cref="CommandRequest.CaptureOutput"/> keeps of each stream.</summary>
-        internal const int MaxCapturedChars = 64 * 1024;
-
-        /// <summary>
-        /// Whether each request keeps a copy of its output and error for <see cref="OnCommandEnded"/>.
-        /// Read on the caller's thread.
-        /// </summary>
-        protected virtual bool CaptureOutput => false;
-
-        /// <summary>
-        /// Told about a request that was refused before it ran: unknown, with arguments that don't
-        /// bind, or unable to run now. Called on the caller's thread, so an override sticks to
-        /// thread-safe work and never throws.
-        /// </summary>
-        protected virtual void OnCommandRefused(CommandRequest request, Exception reason) { }
 
         /// <summary>
         /// Finds the request's command and binds its arguments: a command line's tokens, or the
@@ -82,7 +57,7 @@ namespace Unity.Pipeline.Commands
                         $"A request by parameter name takes no command-line arguments, only {CommandRequest.VerboseOption} and {CommandRequest.OmitNullsOption}; got '{arguments[0]}'.");
 
                 if (!index.TryFindCommand(request.Command, out var named))
-                    throw BasePipelineServer.CommandNotFound(new BasePipelineServer.RawCommandMiss(request.Command, index));
+                    throw BasePipelineServer.CommandNotFound(new BasePipelineServer.RawCommandMiss(request.Command, index.Commands, index.CommandsNamed(request.Command)));
                 parameters = ParseParameters(request.ParametersJson);
                 DropCliToken(named, parameters);
                 var unknown = CommandLineBinder.FindUnknownParameters(named, parameters);
@@ -188,12 +163,19 @@ namespace Unity.Pipeline.Commands
             var converted = BasePipelineServer.ExtractCommandParameters(command, parameters, out var conversionError);
 
             // Reject unconvertible arguments rather than silently running with the default.
+            // The log keeps the name of the method this lived in, which clients and tests match.
             if (!string.IsNullOrEmpty(conversionError))
+            {
+                Debug.LogError($"ExecuteCommandByName: Parameter conversion failed: {conversionError}");
                 throw new ParameterValidationException(command.FullName, conversionError);
+            }
 
             var validationError = BasePipelineServer.ValidateCommandParameters(command, converted);
             if (!string.IsNullOrEmpty(validationError))
+            {
+                Debug.LogError($"ExecuteCommandByName: Parameter validation failed: {validationError}");
                 throw new ParameterValidationException(command.FullName, validationError);
+            }
 
             return converted;
         }

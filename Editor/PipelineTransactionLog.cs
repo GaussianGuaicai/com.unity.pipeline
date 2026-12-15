@@ -2,11 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using Newtonsoft.Json.Serialization;
-using Unity.Pipeline.Commands;
 using UnityEditor;
 using UnityEngine;
 #if UNITY_6000_5_OR_NEWER
@@ -19,39 +16,15 @@ using Unity.Scripting.LifecycleManagement;
 namespace Unity.Pipeline.Editor
 {
     /// <summary>
-    /// One command in the command log: what was asked, by whom, and how it ended. Null values are
-    /// left out of the line.
-    /// </summary>
-    internal sealed class CommandLogEntry
-    {
-        public string Time { get; set; }
-        public string Command { get; set; }
-        public IReadOnlyList<string> Args { get; set; }
-        public JToken Parameters { get; set; }
-        public long? CommandId { get; set; }
-        public string ClientSource { get; set; }
-        public string ClientName { get; set; }
-        public string Caller { get; set; }
-        public string Skill { get; set; }
-        public string ExitCode { get; set; }
-        public bool? Success { get; set; }
-        public string FailureKind { get; set; }
-        public long? DurationMs { get; set; }
-        public bool? Refused { get; set; }
-        public string Output { get; set; }
-        public bool? OutputTruncated { get; set; }
-        public string Error { get; set; }
-        public bool? ErrorTruncated { get; set; }
-    }
-
-    /// <summary>
-    /// Appends one JSON line per command to &lt;project&gt;/Logs/pipeline.log.
-    /// <see cref="RotateForNewSession"/> moves any existing log to pipeline_old.log on the first server
-    /// start of a Unity session: SessionState survives domain reloads but resets on editor restart, so
-    /// the log accumulates across a session's server start/stop cycles and starts fresh each session.
+    /// Appends editor pipeline request/response transactions to &lt;project&gt;/Logs/pipeline.log as a
+    /// JSON array. <see cref="RotateForNewSession"/> rotates any existing log to pipeline_old.log on
+    /// the first server start of a Unity session: SessionState survives domain reloads but resets on
+    /// editor restart, so the log accumulates across a session's server start/stop cycles and starts
+    /// fresh each new session.
     ///
-    /// Rotation and the logs directory are resolved on the main thread; <see cref="Append(CommandLogEntry)"/>
-    /// runs on whichever thread a command ended on and only does thread-safe file I/O.
+    /// Rotation must run on the main thread (SessionState is main-thread only), hence it lives in
+    /// RotateForNewSession (called from server startup), NOT in Append — which runs on the background
+    /// HTTP thread and is restricted to thread-safe file I/O.
     /// </summary>
 #if UNITY_6000_5_OR_NEWER
     [NoAutoStaticsCleanup]
@@ -62,39 +35,13 @@ namespace Unity.Pipeline.Editor
         private const string LogFileName = "pipeline.log";
         private const string OldLogFileName = "pipeline_old.log";
 
-        internal const string TruncatedMarker = "…[truncated]";
-        internal const int MaxArgumentChars = 4 * 1024;
-        internal const int MaxParametersChars = 16 * 1024;
-
-        private static readonly JsonSerializerSettings s_LineSettings = new JsonSerializerSettings
+        // Field names are the JSON keys, so they intentionally stay lowercase. request/response are
+        // JToken so the raw JSON is embedded as real JSON (not a stringified blob) in the log array.
+        private struct Entry
         {
-            ContractResolver = new CamelCasePropertyNamesContractResolver(),
-            NullValueHandling = NullValueHandling.Ignore,
-            Formatting = Formatting.None,
-        };
-
-        private static readonly UTF8Encoding s_Utf8NoBom = new UTF8Encoding(false);
-
-        /// <summary>Serializes appends; commands end concurrently on several threads.</summary>
-        private static readonly object s_AppendGate = new object();
-
-        /// <summary>Directories whose log was checked for the older JSON-array format, in this domain.</summary>
-        private static readonly HashSet<string> s_CheckedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        private static string s_LogsDirectory;
-
-        /// <summary>The log file of this project.</summary>
-        internal static string LogPath => Path.Combine(LogsDirectory, LogFileName);
-
-        /// <summary>
-        /// Where the log is written. Resolved from <see cref="Application.dataPath"/> on the main thread
-        /// (<see cref="RotateForNewSession"/>, or the first read there), then read from any thread.
-        /// Tests point it at a temporary directory.
-        /// </summary>
-        internal static string LogsDirectory
-        {
-            get => s_LogsDirectory ??= Path.Combine(Path.GetDirectoryName(Application.dataPath), "Logs");
-            set => s_LogsDirectory = value;
+            public JToken request;
+            public JToken response;
+            public string time;
         }
 
         /// <summary>
@@ -106,159 +53,118 @@ namespace Unity.Pipeline.Editor
         {
             try
             {
-                var logsDir = LogsDirectory;
                 if (SessionState.GetBool(SessionRotatedKey, false))
                     return;
 
-                Rotate(logsDir);
+                Rotate(GetLogsDirectory());
                 SessionState.SetBool(SessionRotatedKey, true);
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Pipeline command log rotation failed: {ex.Message}");
+                Debug.LogWarning($"Pipeline transaction log rotation failed: {ex.Message}");
             }
         }
 
-        /// <summary>Appends <paramref name="entry"/> to the project's log. Never throws.</summary>
-        public static void Append(CommandLogEntry entry)
+        /// <summary>
+        /// Append one transaction to the JSON-array log. Runs on the background HTTP thread, so it
+        /// uses only thread-safe file I/O (no Unity editor APIs).
+        /// </summary>
+        public static void Append(string requestJson, string responseJson)
         {
             try
             {
-                Append(LogsDirectory, entry);
+                Append(GetLogsDirectory(), requestJson, responseJson);
             }
             catch (Exception ex)
             {
-                // Logging must never break a command.
-                PipelineLog.Warning($"Pipeline command log write failed: {ex.Message}");
+                // Logging must never break request handling.
+                Debug.LogWarning($"Pipeline transaction log write failed: {ex.Message}");
             }
         }
 
         /// <summary>
         /// Back up an existing pipeline.log in <paramref name="logsDir"/> to pipeline_old.log,
-        /// replacing any prior backup.
+        /// replacing any prior backup. No SessionState gate — exposed as the testable rotation seam.
         /// </summary>
         internal static void Rotate(string logsDir)
         {
             Directory.CreateDirectory(logsDir);
-            RotatingFileBackup.RotateToBackup(Path.Combine(logsDir, LogFileName), Path.Combine(logsDir, OldLogFileName));
+
+            var logPath = Path.Combine(logsDir, LogFileName);
+            var oldPath = Path.Combine(logsDir, OldLogFileName);
+            RotatingFileBackup.RotateToBackup(logPath, oldPath);
         }
 
         /// <summary>
-        /// Appends <paramref name="entry"/> as one line to the log in <paramref name="logsDir"/>,
-        /// stamping its time when unset. A log in the older JSON-array format is rotated away first,
-        /// so the file stays one JSON object per line.
+        /// Serializes the log's read-modify-write. Requests are processed concurrently since the
+        /// /api/progress work (an exec response can be written while the next exec runs), so two
+        /// appends may race; without this lock they would drop or corrupt entries.
         /// </summary>
-        internal static void Append(string logsDir, CommandLogEntry entry)
+        private static readonly object m_AppendGate = new object();
+
+        /// <summary>
+        /// Append a transaction to the JSON-array log in an explicit directory. Testable seam behind
+        /// the public <see cref="Append(string,string)"/>.
+        /// </summary>
+        internal static void Append(string logsDir, string requestJson, string responseJson)
         {
-            entry.Time ??= DateTime.UtcNow.ToString("o");
-            var line = ToLine(entry) + "\n";
-
-            lock (s_AppendGate)
+            lock (m_AppendGate)
             {
-                Directory.CreateDirectory(logsDir);
-                var logPath = Path.Combine(logsDir, LogFileName);
-                if (s_CheckedDirectories.Add(logsDir) && StartsWithArray(logPath))
-                    Rotate(logsDir);
-
-                File.AppendAllText(logPath, line, s_Utf8NoBom);
+                AppendLocked(logsDir, requestJson, responseJson);
             }
         }
 
-        /// <summary>The entry for a command that ran and ended, its output and error as captured.</summary>
-        internal static CommandLogEntry EndedEntry(in CommandExecutionInfo info)
+        private static void AppendLocked(string logsDir, string requestJson, string responseJson)
         {
-            var request = info.Request;
-            var entry = RequestEntry(request);
-            entry.Command = info.Command?.FullName ?? request.Command;
-            entry.CommandId = info.CommandId != 0 ? info.CommandId : (long?)null;
-            entry.ClientSource = info.ClientSource;
-            entry.ClientName = info.ClientName;
-            entry.Caller = info.Caller;
-            entry.Skill = info.Skill;
-            entry.ExitCode = info.Result.ToString();
-            entry.Success = info.Success;
-            entry.FailureKind = info.FailureKind;
-            entry.DurationMs = info.DurationMs;
-            entry.Output = NullIfEmpty(request.CapturedOut);
-            entry.OutputTruncated = request.OutTruncated ? true : (bool?)null;
-            entry.Error = NullIfEmpty(request.CapturedError);
-            entry.ErrorTruncated = request.ErrorTruncated ? true : (bool?)null;
-            return entry;
-        }
+            Directory.CreateDirectory(logsDir);
+            var logPath = Path.Combine(logsDir, LogFileName);
 
-        /// <summary>The entry for a request refused before it ran, with why.</summary>
-        internal static CommandLogEntry RefusedEntry(CommandRequest request, Exception reason)
-        {
-            var entry = RequestEntry(request);
-            var requester = request.Requester;
-            entry.CommandId = requester.InvocationId;
-            entry.ClientSource = requester.Source;
-            entry.ClientName = requester.Name;
-            entry.Caller = requester.Caller;
-            entry.Skill = requester.Skill;
-            entry.Success = false;
-            entry.Refused = true;
-            entry.Error = Cap(reason.Message, DefaultCommandExecutor.MaxCapturedChars);
-            return entry;
-        }
+            var entries = ReadEntries(logPath);
+            entries.Add(new Entry
+            {
+                request = ToJsonToken(requestJson),
+                response = ToJsonToken(responseJson),
+                time = DateTime.UtcNow.ToString("o")
+            });
 
-        private static CommandLogEntry RequestEntry(CommandRequest request) => new CommandLogEntry
-        {
-            Command = request.Command,
-            Args = CapArgs(request.Arguments),
-            Parameters = ParametersToken(request.ParametersJson),
-        };
-
-        private static string NullIfEmpty(string value) => string.IsNullOrEmpty(value) ? null : value;
-
-        /// <summary><paramref name="entry"/> as one line of compact, camelCase JSON, nulls left out.</summary>
-        internal static string ToLine(CommandLogEntry entry) => JsonConvert.SerializeObject(entry, s_LineSettings);
-
-        /// <summary>The arguments, each longer than <see cref="MaxArgumentChars"/> cut short.</summary>
-        internal static IReadOnlyList<string> CapArgs(IReadOnlyList<string> arguments)
-        {
-            if (arguments == null || arguments.Count == 0)
-                return null;
-
-            var capped = new string[arguments.Count];
-            for (var i = 0; i < arguments.Count; i++)
-                capped[i] = Cap(arguments[i], MaxArgumentChars);
-            return capped;
+            File.WriteAllText(logPath, JsonConvert.SerializeObject(entries, Formatting.Indented));
         }
 
         /// <summary>
-        /// Structured parameters embedded as JSON; a string when they are not JSON or are longer than
-        /// <see cref="MaxParametersChars"/>; null when there are none.
+        /// Embed a raw JSON payload as a real JSON token. Falls back to a JSON string for empty or
+        /// non-JSON payloads, so the log file always stays valid JSON.
         /// </summary>
-        internal static JToken ParametersToken(string parametersJson)
+        private static JToken ToJsonToken(string raw)
         {
-            if (string.IsNullOrEmpty(parametersJson))
-                return null;
-            if (parametersJson.Length > MaxParametersChars)
-                return new JValue(Cap(parametersJson, MaxParametersChars));
+            if (string.IsNullOrEmpty(raw))
+                return JValue.CreateNull();
 
             try
             {
-                return JToken.Parse(parametersJson);
+                return JToken.Parse(raw);
             }
             catch (JsonException)
             {
-                return new JValue(parametersJson);
+                return new JValue(raw);
             }
         }
 
-        private static string Cap(string value, int maxChars) =>
-            value == null || value.Length <= maxChars ? value : value.Substring(0, maxChars) + TruncatedMarker;
+        private static string GetLogsDirectory()
+        {
+            var projectPath = Path.GetDirectoryName(Application.dataPath);
+            return Path.Combine(projectPath, "Logs");
+        }
 
-        private static bool StartsWithArray(string logPath)
+        private static List<Entry> ReadEntries(string logPath)
         {
             if (!File.Exists(logPath))
-                return false;
+                return new List<Entry>();
 
-            using var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            int first;
-            while ((first = stream.ReadByte()) != -1 && char.IsWhiteSpace((char)first)) { }
-            return first == '[';
+            var json = File.ReadAllText(logPath);
+            if (string.IsNullOrEmpty(json))
+                return new List<Entry>();
+
+            return JsonConvert.DeserializeObject<List<Entry>>(json) ?? new List<Entry>();
         }
     }
 }
