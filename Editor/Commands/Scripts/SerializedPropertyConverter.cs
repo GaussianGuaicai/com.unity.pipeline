@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json.Linq;
 using Unity.Pipeline.Editor.Authoring;
@@ -12,24 +11,6 @@ using Object = UnityEngine.Object;
 
 namespace Unity.Pipeline.Editor.Commands.Scripts
 {
-    /// <summary>
-    /// Bridges agent-supplied JSON values and Unity's <see cref="SerializedProperty"/> model for the
-    /// set_serialized_field / get_serialized_fields commands (CLI-195).
-    ///
-    /// Supported property kinds: integers, floats, bools, strings, enums, Vector2/3/4, Color,
-    /// Quaternion, Rect, Bounds, object references, arrays and lists, and [Serializable] composites.
-    /// Object references accept an <see cref="ObjectRef"/> handle (resolved via <see cref="ObjectResolver"/>)
-    /// — assets by GUID/fileId or path, and scene objects by instanceId/hierarchyPath. Arrays are also
-    /// addressed element-by-element via a path like "myArray.Array.data[2]" (Unity's native
-    /// SerializedProperty path syntax) — see the commands.
-    ///
-    /// Vector-like values are written from a named object (<c>{"x":1,"y":2}</c>), a positional array
-    /// (<c>[1,2]</c>) or a comma-separated string (<c>"1,2"</c>), and read back as a named object.
-    /// A composite (a <see cref="SerializedPropertyType.Generic"/> property that is not an array) reads
-    /// as a JSON object of its child fields and is written from one; only the keys given change.
-    /// Enums are written by name (a [Flags] combination as <c>"A, B"</c> or <c>"A|B"</c>) or by their
-    /// underlying value, never by declaration index.
-    /// </summary>
     static class SerializedPropertyConverter
     {
         static readonly string[] s_XY = { "x", "y" };
@@ -115,7 +96,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                     prop.boundsValue = ToBounds(prop, value);
                     break;
                 case SerializedPropertyType.ObjectReference:
-                    prop.objectReferenceValue = ResolveObjectReference(value);
+                    ObjectResolver.AssignReference(prop, ResolveObjectReference(value));
                     break;
                 case SerializedPropertyType.ArraySize:
                     // Resizing an array via "<field>.Array.size" — the property is an int under the hood.
@@ -222,7 +203,13 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             return result;
         }
 
-        private static string ChildNames(SerializedProperty prop) => string.Join(", ", Children(prop).Select(c => c.name));
+        private static string ChildNames(SerializedProperty prop)
+        {
+            var names = new List<string>();
+            foreach (var child in Children(prop))
+                names.Add(child.name);
+            return string.Join(", ", names);
+        }
 
         /// <summary>The direct children of a composite, hidden ones included, so a read round-trips through a write.</summary>
         private static IEnumerable<SerializedProperty> Children(SerializedProperty prop)
@@ -409,9 +396,13 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             return number;
         }
 
-        private static string DescribeConstants(Type enumType) =>
-            string.Join(", ", Enum.GetValues(enumType).Cast<object>()
-                .Select(v => $"{v} = {Convert.ToInt64(v, CultureInfo.InvariantCulture)}"));
+        private static string DescribeConstants(Type enumType)
+        {
+            var constants = new List<string>();
+            foreach (var v in Enum.GetValues(enumType))
+                constants.Add($"{v} = {Convert.ToInt64(v, CultureInfo.InvariantCulture)}");
+            return string.Join(", ", constants);
+        }
 
         private static int IndexOfEnumName(SerializedProperty prop, string name)
         {
@@ -468,9 +459,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
 
         private static Object ResolveObjectReference(JToken value)
         {
-            // An explicit null clears the reference; anything else MUST resolve — never silently no-op
-            // (an unresolved handle used to be dropped, so the command reported success while assigning
-            // nothing).
+            // Anything but an explicit null must resolve, or the call would report success while assigning nothing.
             if (value == null || value.Type == JTokenType.Null)
                 return null;
 
@@ -514,13 +503,17 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
 
             float[] items = null;
             if (value is JArray array)
-                items = array.Select((a, i) => ToFloat(prop, a, i < names.Length ? names[i] : $"[{i}]")).ToArray();
+            {
+                items = new float[array.Count];
+                for (int i = 0; i < items.Length; i++)
+                    items[i] = ToFloat(prop, array[i], i < names.Length ? names[i] : $"[{i}]");
+            }
             else if (value != null && value.Type == JTokenType.String)
                 items = ParseList(prop, value.ToObject<string>(), names);
 
             if (items == null || items.Length < required || items.Length > names.Length)
             {
-                var optional = required < names.Length ? $" ({string.Join(", ", names.Skip(required))} optional)" : "";
+                var optional = required < names.Length ? $" ({string.Join(", ", names, required, names.Length - required)} optional)" : "";
                 var received = items != null ? $"{items.Length} components" : $"a '{value?.Type.ToString() ?? "null"}'";
                 throw new ArgumentException(
                     $"Field '{prop.propertyPath}' expects {string.Join(", ", names)}{optional} as an object " +
@@ -541,7 +534,6 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
                 return token.ToObject<float>();
 
-            // A number sent as a string ({"x":"1"}) was accepted before; keep accepting it.
             if (token.Type == JTokenType.String
                 && float.TryParse(token.ToObject<string>(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
                 return parsed;

@@ -1,0 +1,28 @@
+{
+    "name": "Unity.Pipeline.Editor.Previews.Gltf",
+    "rootNamespace": "Unity.Pipeline.Editor.Previews",
+    "references": [
+        "Unity.Pipeline.Editor",
+        "glTFast",
+        "glTFast.Export"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "PIPELINE_GLTFAST"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.cloud.gltfast",
+            "expression": "6.0.0",
+            "define": "PIPELINE_GLTFAST"
+        }
+    ],
+    "noEngineReferences": false
+}
