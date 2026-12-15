@@ -10,20 +10,6 @@ using Object = UnityEngine.Object;
 
 namespace Unity.Pipeline.Editor.Commands.Materials
 {
-    /// <summary>
-    /// Bridges agent-supplied JSON values and a <see cref="Material"/>'s shader properties for the
-    /// get_material_properties / set_material_properties commands (CLI-213).
-    ///
-    /// Value encoding by shader property type:
-    /// - Float / Range / Int : a JSON number
-    /// - Color               : <c>[r, g, b, a]</c> (floats 0–1) or a <c>"#RRGGBB"</c>/<c>"#RRGGBBAA"</c> hex string
-    /// - Vector              : <c>[x, y, z, w]</c>
-    /// - Texture (TexEnv)    : an <see cref="ObjectRef"/> object (resolved + confined to the authoring
-    ///                         root), or <c>null</c> to clear
-    ///
-    /// Reads return the same shapes (Color as <c>[r,g,b,a]</c>, Vector as <c>[x,y,z,w]</c>, Texture as
-    /// <c>{ texture: ObjectRef }</c> or null) so a read round-trips back through a write.
-    /// </summary>
     internal static class MaterialValueConverter
     {
         /// <summary>
