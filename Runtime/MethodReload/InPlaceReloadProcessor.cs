@@ -1,28 +1,38 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 // Roslyn — the bundled UnityPipeline.Microsoft.CodeAnalysis* plugins — ships only to the Editor and
-// Mono desktop players (Runtime/Plugins/CodeAnalysis/*.dll.meta), so mobile, console and IL2CPP players compile the
+// desktop players (Runtime/Plugins/CodeAnalysis/*.dll.meta), so mobile/console players compile the
 // source-reload path out. The dotnet harnesses (IlInterpreter/BundledRoslyn.props) define PIPELINE_HAS_ROSLYN.
-#if UNITY_EDITOR || (UNITY_STANDALONE && !ENABLE_IL2CPP) || PIPELINE_HAS_ROSLYN
+#if UNITY_EDITOR || UNITY_STANDALONE || PIPELINE_HAS_ROSLYN
 using UnityPipeline.Microsoft.CodeAnalysis;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp.Syntax;
 #endif
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Compilation;
+using UnityEngine;
 
 namespace Unity.Pipeline.MethodReload
 {
-#if UNITY_EDITOR || (UNITY_STANDALONE && !ENABLE_IL2CPP) || PIPELINE_HAS_ROSLYN
+#if UNITY_EDITOR || UNITY_STANDALONE || PIPELINE_HAS_ROSLYN
     /// <summary>
     /// Main orchestrator for in-place method reload processing.
     /// Handles the complete pipeline: source parsing -> transformation -> compilation.
     /// </summary>
     static class InPlaceReloadProcessor
     {
-        /// <summary>Compiles a file's [MethodReload] methods; on the main thread it runs synchronously to avoid a deadlock.</summary>
+        /// <summary>
+        /// Process a source file for in-place method reload.
+        /// Extracts [MethodReload] methods, transforms to static overrides, and compiles.
+        /// DEADLOCK FIX: Detects main thread and uses synchronous processing when needed.
+        /// </summary>
+        /// <param name="sourceFilePath">Path to source file containing [MethodReload] methods</param>
+        /// <param name="assemblyDir">Optional directory to save compiled assembly</param>
+        /// <param name="pdb">Emit debug symbols mapped to the original source so breakpoints bind.</param>
+        /// <returns>Compilation result with success/failure and diagnostic information</returns>
         public static Task<InPlaceReloadResult> ProcessSourceFileAsync(string sourceFilePath, string assemblyDir = null, bool pdb = false, bool useInterpreter = false)
         {
             // Runs synchronously on the calling (main) thread; returns a completed Task.
@@ -47,6 +57,8 @@ namespace Unity.Pipeline.MethodReload
 
             try
             {
+                Debug.Log($"MethodReload: Processing source file synchronously on main thread: {sourceFilePath}");
+
                 // The interpreter backend needs #line directives when source-line errors are
                 // enabled: its runtime errors resolve locations from the embedded PDB, which are
                 // only meaningful mapped to the user's file.
@@ -77,6 +89,10 @@ namespace Unity.Pipeline.MethodReload
                 {
                     result.Success = true;
                     result.CompilationDiagnostics = prep.Diagnostics;
+                    Debug.Log($"MethodReload: {sourceFilePath} is up to date — all " +
+                        $"{prep.UpToDateMethods.Count} [MethodReload] method(s) match the compiled baseline" +
+                        (result.RevertedMethods.Count > 0
+                            ? $"; removed {result.RevertedMethods.Count} stale override(s)" : "") + ".");
                     return result;
                 }
 
@@ -85,16 +101,24 @@ namespace Unity.Pipeline.MethodReload
                 result.Success = compilationResult.IsSuccess;
                 result.AssemblyName = compilationResult.AssemblyName;
                 result.RegisteredMethods = compilationResult.RegisteredMethods;
-                result.CompilationDiagnostics = Concat(prep.Diagnostics, compilationResult.Diagnostics);
+                result.CompilationDiagnostics = prep.Diagnostics.Concat(compilationResult.Diagnostics).ToList();
 
-                if (!result.Success)
+                if (result.Success)
+                {
+                    Debug.Log($"MethodReload: In-place reload successful for {sourceFilePath} - {result.RegisteredMethods.Count} methods registered" +
+                        (result.UpToDateMethods.Count > 0 ? $" ({result.UpToDateMethods.Count} up to date, left compiled)" : ""));
+                }
+                else
+                {
                     result.ErrorMessage = compilationResult.ErrorDetails ?? "Compilation failed";
+                    Debug.LogError($"MethodReload: In-place reload compilation failed: {result.ErrorMessage}");
+                }
 
                 return result;
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"MethodReload: Error processing source file {sourceFilePath}: {ex}");
+                Debug.LogError($"MethodReload: Error processing source file {sourceFilePath}: {ex.Message}\n{ex.StackTrace}");
 
                 result.ErrorMessage = $"Processing error: {ex.Message}";
                 return result;
@@ -166,7 +190,7 @@ namespace Unity.Pipeline.MethodReload
                 : null;
             if (unchanged != null && unchanged.Count > 0)
             {
-                foreach (var name in new List<string>(extraction.Methods.Keys))
+                foreach (var name in extraction.Methods.Keys.ToList())
                 {
                     if (!unchanged.Contains(name)) continue;
                     if (forceInclude != null && forceInclude.Contains(name)) continue;
@@ -191,43 +215,6 @@ namespace Unity.Pipeline.MethodReload
             if (classDecl == null)
             {
                 prep.Error = $"Could not find class '{extraction.TypeName}' in source.";
-                return prep;
-            }
-
-            // The extraction gate reads return types as written; an alias such as
-            // `using Items = IEnumerable<int>` resolves to its real type only here. The interpreter
-            // has no async method builder, so an async override would never run there.
-            var methods = new List<MethodDeclarationSyntax>();
-            foreach (var part in SourceCodeTransformer.TypeParts(classDecl))
-            {
-                foreach (var member in part.Members)
-                {
-                    if (member is MethodDeclarationSyntax m)
-                        methods.Add(m);
-                }
-            }
-            foreach (var method in methods)
-            {
-                var name = method.Identifier.ValueText;
-                if (!extraction.Methods.ContainsKey(name))
-                    continue;
-                string reason;
-                if (IsExcludedIteratorReturn(model.GetTypeInfo(method.ReturnType).Type))
-                    reason = ExcludedIteratorReason(method);
-                else if (!enforcePublicAccess && method.Modifiers.Any(SyntaxKind.AsyncKeyword))
-                    reason = "async methods cannot be reloaded through the interpreter";
-                else
-                    continue;
-                extraction.Methods.Remove(name);
-                extraction.MethodSignatures.Remove(name);
-                var skipped = $"'{name}' ({reason})";
-                extraction.SkippedMethods.Add(skipped);
-                prep.Diagnostics.Add($"[MethodReload] {skipped} was skipped.");
-            }
-            if (extraction.Methods.Count == 0)
-            {
-                prep.Error = $"No reloadable [MethodReload] methods in {sourceFilePath}. Skipped: " +
-                             $"{string.Join(", ", extraction.SkippedMethods)}.";
                 return prep;
             }
 
@@ -256,7 +243,7 @@ namespace Unity.Pipeline.MethodReload
                 rewriteInterpolations: !enforcePublicAccess);
 
             prep.TypeName = extraction.TypeName;
-            prep.MethodNames = new List<string>(extraction.Methods.Keys);
+            prep.MethodNames = extraction.Methods.Keys.ToList();
             prep.Success = true;
             return prep;
         }
@@ -303,7 +290,7 @@ namespace Unity.Pipeline.MethodReload
                 if (!MethodReloadCompiler.TryCompileOverrideBytes(prep.TransformedCode, tempName, out var il, out var compileDiagnostics, documentPath: sourceFilePath, preprocessorSymbols: preprocessorSymbols))
                 {
                     r.Error = "Compilation failed";
-                    r.Diagnostics = Concat(prep.Diagnostics, compileDiagnostics);
+                    r.Diagnostics = prep.Diagnostics.Concat(compileDiagnostics).ToList();
                     return r;
                 }
 
@@ -311,13 +298,47 @@ namespace Unity.Pipeline.MethodReload
                 r.TypeName = prep.TypeName;
                 r.MethodNames = prep.MethodNames;
                 r.IlBytes = il;
-                r.Diagnostics = Concat(prep.Diagnostics, compileDiagnostics);
+                r.Diagnostics = prep.Diagnostics.Concat(compileDiagnostics).ToList();
                 return r;
             }
             catch (Exception ex)
             {
                 r.Error = $"Push compile error: {ex.Message}";
                 return r;
+            }
+        }
+
+        /// <summary>
+        /// Check if a source file contains [MethodReload] methods.
+        /// Simple synchronous check to avoid async deadlocks in tests.
+        /// </summary>
+        /// <param name="sourceFilePath">Path to source file to check</param>
+        /// <returns>True if file contains [MethodReload] methods</returns>
+        public static Task<bool> ContainsMethodReloadableMethodsAsync(string sourceFilePath)
+        {
+            try
+            {
+                if (!File.Exists(sourceFilePath))
+                {
+                    return Task.FromResult(false);
+                }
+
+                // Use synchronous read for simple attribute check to avoid deadlocks
+                var sourceCode = File.ReadAllText(sourceFilePath);
+                if (string.IsNullOrEmpty(sourceCode))
+                {
+                    return Task.FromResult(false);
+                }
+
+                // Quick check for the [MethodReload] attribute. Prefix match (no closing bracket) so
+                // combined attribute lists like [MethodReload, DebugPanel("x")] still pass.
+                var result = sourceCode.Contains("[MethodReload");
+                return Task.FromResult(result);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"MethodReload: Error checking for [MethodReload] methods in {sourceFilePath}: {ex.Message}");
+                return Task.FromResult(false);
             }
         }
 
@@ -330,6 +351,7 @@ namespace Unity.Pipeline.MethodReload
             {
                 if (!File.Exists(filePath))
                 {
+                    Debug.LogError($"MethodReload: Source file not found: {filePath}");
                     return null;
                 }
 
@@ -337,7 +359,7 @@ namespace Unity.Pipeline.MethodReload
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Method reload could not read {filePath}: {ex.Message}");
+                Debug.LogError($"MethodReload: Error reading source file {filePath}: {ex.Message}");
                 return null;
             }
         }
@@ -356,15 +378,10 @@ namespace Unity.Pipeline.MethodReload
                     RoslynCompilationService.ProjectParseOptions(preprocessorSymbols));
                 var root = syntaxTree.GetRoot();
 
-                ClassDeclarationSyntax classDeclaration = null;
-                foreach (var node in root.DescendantNodes())
-                {
-                    if (node is ClassDeclarationSyntax candidate && HasTaggedMethod(candidate))
-                    {
-                        classDeclaration = candidate;
-                        break;
-                    }
-                }
+                // Find the class containing [MethodReload] methods.
+                var classDeclaration = root.DescendantNodes()
+                    .OfType<ClassDeclarationSyntax>()
+                    .FirstOrDefault(c => c.DescendantNodes().OfType<MethodDeclarationSyntax>().Any(SourceCodeTransformer.HasMethodReloadAttribute));
 
                 if (classDeclaration == null)
                 {
@@ -382,23 +399,14 @@ namespace Unity.Pipeline.MethodReload
                 // type — would otherwise be dropped without a word, leaving a woven prologue that
                 // never finds an override. Surface each one loudly; when nothing else is
                 // reloadable, these become the reload's error.
-                foreach (var node in root.DescendantNodes())
+                foreach (var method in root.DescendantNodes()
+                             .OfType<MethodDeclarationSyntax>().Where(SourceCodeTransformer.HasMethodReloadAttribute))
                 {
-                    if (!(node is MethodDeclarationSyntax method) || !SourceCodeTransformer.HasMethodReloadAttribute(method))
-                        continue;
-                    TypeDeclarationSyntax owner = null;
-                    var ownerNames = new List<string>();
-                    foreach (var ancestor in method.Ancestors())
-                    {
-                        if (!(ancestor is TypeDeclarationSyntax type))
-                            continue;
-                        owner ??= type;
-                        ownerNames.Add(type.Identifier.ValueText);
-                    }
+                    var owner = method.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
                     if (owner == null || (owner is ClassDeclarationSyntax ownerClass && parts.Contains(ownerClass)))
                         continue;
-                    ownerNames.Reverse();
-                    var ownerChain = string.Join(".", ownerNames);
+                    var ownerChain = string.Join(".", method.Ancestors()
+                        .OfType<TypeDeclarationSyntax>().Reverse().Select(t => t.Identifier.ValueText));
                     result.SkippedMethods.Add(owner.Parent is TypeDeclarationSyntax
                         ? $"'{method.Identifier.ValueText}' (declared in nested type '{ownerChain}' — " +
                           "method reload only supports methods declared directly in a top-level class)"
@@ -406,23 +414,18 @@ namespace Unity.Pipeline.MethodReload
                           $"type with [MethodReload] methods, '{result.TypeName}', is reloaded per file; split the file)");
                 }
 
-                var methodReloadableMethods = new List<MethodDeclarationSyntax>();
-                foreach (var part in parts)
-                {
-                    foreach (var member in part.Members)
-                    {
-                        if (member is MethodDeclarationSyntax tagged && SourceCodeTransformer.HasMethodReloadAttribute(tagged))
-                            methodReloadableMethods.Add(tagged);
-                    }
-                }
+                var methodReloadableMethods = parts
+                    .SelectMany(p => p.Members.OfType<MethodDeclarationSyntax>())
+                    .Where(SourceCodeTransformer.HasMethodReloadAttribute);
 
                 foreach (var method in methodReloadableMethods)
                 {
                     var methodName = method.Identifier.ValueText;
 
-                    // Tagged methods must pass the same gate the weaver applies. The weaver never
-                    // weaves a dispatch prologue into the others, so their override would register
-                    // and then never run — reload would report success while silently no-opping.
+                    // Tagged methods must pass the same gate the weaver applies (void or
+                    // IEnumerator returns; instance or static). The weaver never weaves a
+                    // dispatch prologue into the others, so their override would register and
+                    // then never run — reload would report success while silently no-opping.
                     if (!IsMethodLevelSupported(method, out var skipReason))
                     {
                         result.SkippedMethods.Add($"'{methodName}' ({skipReason})");
@@ -438,75 +441,37 @@ namespace Unity.Pipeline.MethodReload
                     }
                 }
 
+                Debug.Log($"MethodReload: Extracted {result.Methods.Count} [MethodReload] methods from class {result.TypeName}");
                 return result;
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"MethodReload: Error extracting [MethodReload] methods: {ex}");
+                Debug.LogError($"MethodReload: Error extracting [MethodReload] methods: {ex.Message}");
                 return result;
             }
         }
 
-        private static bool HasTaggedMethod(ClassDeclarationSyntax classDeclaration)
-        {
-            foreach (var node in classDeclaration.DescendantNodes())
-            {
-                if (node is MethodDeclarationSyntax method && SourceCodeTransformer.HasMethodReloadAttribute(method))
-                    return true;
-            }
-            return false;
-        }
-
-        private static List<string> Concat(List<string> first, List<string> second)
-        {
-            var combined = new List<string>(first.Count + second.Count);
-            combined.AddRange(first);
-            combined.AddRange(second);
-            return combined;
-        }
-
         /// <summary>
         /// Gate for explicitly-tagged [MethodReload] methods, mirroring the skips the weaver applies
-        /// (MethodReloadInPlaceILPostProcessor.Process): it weaves every return type except
-        /// IEnumerable, IEnumerable&lt;T&gt; and IEnumerator&lt;T&gt;, so extracting those would produce an
-        /// override that never runs. Value returns go through the result dispatch, and so do
-        /// coroutines (System.Collections.IEnumerator), whose override iterator is what
-        /// StartCoroutine drives. Instance and static methods both weave (a static dispatches with
-        /// a null instance).
+        /// (MethodReloadInPlaceILPostProcessor.Process): unsupported return types get no dispatch
+        /// prologue, so extracting them would produce an override that never runs. Instance and
+        /// STATIC methods both weave (a static dispatches with a null instance). Coroutines
+        /// (System.Collections.IEnumerator) are supported: the weaver routes them through the
+        /// result dispatch, and the override's iterator — compiled or interpreted — is what
+        /// StartCoroutine drives.
         /// </summary>
         private static bool IsMethodLevelSupported(MethodDeclarationSyntax method, out string reason)
         {
             var returnType = method.ReturnType.ToString();
-            var name = returnType.Split('<')[0];
-            name = name.Substring(name.LastIndexOf('.') + 1);
-            if (name == "IEnumerable" || (name == "IEnumerator" && returnType.Contains("<")))
+            if (returnType != "void" &&
+                returnType is not ("IEnumerator" or "System.Collections.IEnumerator"))
             {
-                reason = ExcludedIteratorReason(method);
+                reason = $"returns {returnType} — void methods and IEnumerator coroutines only";
                 return false;
             }
 
             reason = null;
             return true;
-        }
-
-        private static string ExcludedIteratorReason(MethodDeclarationSyntax method) =>
-            $"returns {method.ReturnType} — coroutines must return System.Collections.IEnumerator";
-
-        /// <summary>
-        /// The resolved form of the <see cref="IsMethodLevelSupported"/> return-type check, which
-        /// also sees through aliases.
-        /// </summary>
-        private static bool IsExcludedIteratorReturn(ITypeSymbol type)
-        {
-            switch (type?.OriginalDefinition.SpecialType)
-            {
-                case SpecialType.System_Collections_IEnumerable:
-                case SpecialType.System_Collections_Generic_IEnumerable_T:
-                case SpecialType.System_Collections_Generic_IEnumerator_T:
-                    return true;
-                default:
-                    return false;
-            }
         }
 
         /// <summary>
@@ -519,6 +484,7 @@ namespace Unity.Pipeline.MethodReload
                 return null;
 
             var bodyText = method.Body.ToString().Trim();
+            // Remove outer braces
             if (bodyText.StartsWith("{") && bodyText.EndsWith("}"))
             {
                 bodyText = bodyText.Substring(1, bodyText.Length - 2).Trim();
@@ -564,6 +530,7 @@ namespace Unity.Pipeline.MethodReload
         {
             try
             {
+                // Generate a temporary file name for the transformed code
                 var tempFileName = $"InPlace_{prep.TypeName}_{DateTime.Now:yyyyMMdd_HHmmss}";
 
                 return MethodReloadCompiler.CompileSourceCodeOnMainThread(
@@ -582,6 +549,8 @@ namespace Unity.Pipeline.MethodReload
             }
             catch (Exception ex)
             {
+                Debug.LogError($"MethodReload: Error compiling transformed code for {prep.TypeName}: {ex.Message}");
+
                 return MethodReloadCompileResult.Failure(
                     "Compilation Error",
                     ex.Message,
@@ -621,16 +590,16 @@ namespace Unity.Pipeline.MethodReload
             public bool HasMethods => Methods.Count > 0;
 
             /// <summary>
-            /// Explicitly-tagged methods that were rejected with the reason ("'Items' (returns
-            /// IEnumerable&lt;int&gt; — coroutines must return System.Collections.IEnumerator)"), so
-            /// the caller can report them instead of failing opaquely.
+            /// Explicitly-tagged methods that were rejected with the reason ("'Total' (returns
+            /// int — void methods and IEnumerator coroutines only)"), so the caller can report
+            /// them instead of failing opaquely.
             /// </summary>
             public List<string> SkippedMethods { get; } = new List<string>();
         }
     }
 #else
     /// <summary>
-    /// Source-file method reload needs Roslyn, which ships only to the Editor and Mono desktop players.
+    /// Source-file method reload needs Roslyn, which ships only to the Editor and desktop players.
     /// Players on other platforms (mobile, console, WebGL) still take pushed, pre-compiled overrides
     /// through the interpreter. <c>reload_file</c> answers <see cref="SourceReloadSupport"/>'s
     /// message before it gets here (a player has no source files to resolve anyway); these stubs
@@ -668,22 +637,21 @@ namespace Unity.Pipeline.MethodReload
 
     /// <summary>
     /// Whether this build can compile a source file for method reload. Roslyn — the bundled
-    /// UnityPipeline.Microsoft.CodeAnalysis* plugins — ships only to the Editor and Mono desktop players
-    /// (Runtime/Plugins/CodeAnalysis/*.dll.meta), and an IL2CPP player has no managed assemblies
-    /// for it to compile against, so <c>reload_file</c> on any other player must answer with
-    /// <see cref="NotSupportedMessage"/> up front: the source lookup and compile that follow would
-    /// otherwise fail with a misleading "File Not Found" or a wall of missing-type errors.
+    /// UnityPipeline.Microsoft.CodeAnalysis* plugins — ships only to the Editor and desktop players
+    /// (Runtime/Plugins/CodeAnalysis/*.dll.meta), so <c>reload_file</c> on any other player must
+    /// answer with <see cref="NotSupportedMessage"/> up front: the source lookup that follows would
+    /// otherwise fail first with a misleading "File Not Found", since a player ships no .cs files.
     /// A readonly field rather than a const so the early return does not make the rest of the
     /// command unreachable code at compile time.
     /// </summary>
     static class SourceReloadSupport
     {
         public const string NotSupportedMessage =
-            "Source-file method reload is only supported in the Editor and in Mono desktop players (Windows/Mac/Linux). " +
+            "Source-file method reload is only supported in the Editor and in desktop players (Windows/Mac/Linux). " +
             "Push pre-compiled overrides from the Editor with " + CommandNames.ScriptMethodreloadReloadPlayer + " instead.";
 
         public static readonly bool Available =
-#if UNITY_EDITOR || ((UNITY_STANDALONE || PIPELINE_HAS_ROSLYN) && !ENABLE_IL2CPP)
+#if UNITY_EDITOR || UNITY_STANDALONE || PIPELINE_HAS_ROSLYN
             true;
 #else
             false;

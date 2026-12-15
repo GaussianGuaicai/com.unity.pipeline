@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using UnityEditorInternal;
 
@@ -39,7 +40,7 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
                 targets.Add(FromGuid(guid, current));
             }
 
-            if (current != EditorGuid && !targets.Exists(t => t.Guid == current))
+            if (current != EditorGuid && targets.All(t => t.Guid != current))
                 targets.Add(FromGuid(current, current));
 
             return targets;
@@ -58,16 +59,18 @@ namespace Unity.Pipeline.Editor.Commands.Profiling
             requested = requested.Trim();
 
             if (string.Equals(requested, "editor", StringComparison.OrdinalIgnoreCase))
-                return targets.Find(t => t.IsEditor);
+                return targets.FirstOrDefault(t => t.IsEditor);
 
             if (int.TryParse(requested, out var guid))
-                return targets.Find(t => t.Guid == guid);
+                return targets.FirstOrDefault(t => t.Guid == guid);
 
-            var exact = targets.FindAll(t => string.Equals(t.Name, requested, StringComparison.OrdinalIgnoreCase));
+            var exact = targets.Where(t => string.Equals(t.Name, requested, StringComparison.OrdinalIgnoreCase)).ToList();
             if (exact.Count == 1)
                 return exact[0];
 
-            var partial = targets.FindAll(t => t.Name != null && t.Name.IndexOf(requested, StringComparison.OrdinalIgnoreCase) >= 0);
+            var partial = targets
+                .Where(t => t.Name != null && t.Name.IndexOf(requested, StringComparison.OrdinalIgnoreCase) >= 0)
+                .ToList();
             return partial.Count == 1 ? partial[0] : null;
         }
 

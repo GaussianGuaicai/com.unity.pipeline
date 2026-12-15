@@ -86,7 +86,7 @@ namespace Unity.Pipeline
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Failed to delete '{path}': {ex.Message}");
+                Debug.LogWarning($"Pipeline: Failed to delete '{path}': {ex.Message}");
             }
         }
     }

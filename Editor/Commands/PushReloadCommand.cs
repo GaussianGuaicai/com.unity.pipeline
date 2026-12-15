@@ -1,8 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Linq;
 using Newtonsoft.Json;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Compilation;
@@ -28,8 +27,8 @@ namespace Unity.Pipeline.Editor.Commands
     /// Reload Interpreter Watch section of the Pipeline settings page, Project Settings > Pipeline > Editor (<see cref="EditorMethodReloadWatcher"/>).
     ///
     /// Requires a Development Build connected to the editor (Build Settings → Autoconnect Profiler,
-    /// or attach via the Profiler/Console) with the runtime Pipeline enabled. The command waits for
-    /// each target player's ack and fails when a player rejects the push or does not answer.
+    /// or attach via the Profiler/Console) with the runtime Pipeline enabled. The player's
+    /// ack is asynchronous and logged to the editor console.
     /// </summary>
 #if UNITY_6000_5_OR_NEWER
     [NoAutoStaticsCleanup]
@@ -41,24 +40,13 @@ namespace Unity.Pipeline.Editor.Commands
         private static bool s_Registered;
 
         // Pending-ack watchdog. A push that reaches no receiver (e.g. the runtime Pipeline isn't
-        // enabled in the player) would otherwise never complete. One entry per expected ack; an ack
-        // completes the oldest entry for its player (acks carry no correlation id). A timed-out entry
-        // stays queued until its late ack or the player's disconnect, so that ack cannot complete a
-        // later push. Editor-session static: a domain reload fails pending entries and drops the ack
-        // handler itself.
+        // enabled in the player) is otherwise indistinguishable from success: the editor logs
+        // "pushed … (ack async)" and then nothing, forever. One entry per expected ack; entries are
+        // matched to acks oldest-first (acks carry no correlation id). Editor-session static: a
+        // domain reload drops pending entries together with the ack handler itself.
         private const double AckTimeoutSeconds = 5.0;
-        private static readonly List<PendingAck> s_PendingAcks = new List<PendingAck>();
+        private static readonly List<(double deadline, string desc)> s_PendingAcks = new List<(double, string)>();
         private static bool s_AckPumpHooked;
-
-        private sealed class PendingAck
-        {
-            public double Deadline;
-            public int PlayerId;
-            public string Desc;
-            public bool TimedOut;
-            public readonly TaskCompletionSource<PushAck> Completion =
-                new TaskCompletionSource<PushAck>(TaskCreationOptions.RunContinuationsAsynchronously);
-        }
 
         static PushReloadCommand()
         {
@@ -66,12 +54,12 @@ namespace Unity.Pipeline.Editor.Commands
         }
 
         [CliGroupCommand(Group,
-            "Compile a file's (or folder's) [MethodReload] method(s) and push the IL to a connected player (IL2CPP-safe) over PlayerConnection, then wait for the player to apply it. Folders are walked recursively and pushed once.",
+            "Compile a file's (or folder's) [MethodReload] method(s) and push the IL to a connected player (IL2CPP-safe) over PlayerConnection. Folders are walked recursively and pushed once.",
             MainThreadRequired = true,
             Tags = new[] { "scripts/methodreload" },
             Effect = CommandEffect.Destructive)]
-        internal static async Task<ExitCode> ReloadPlayer(CommandContext cmd,
-            [CliArg("filename", "Source .cs file or a folder containing [MethodReload] methods (e.g. Assets/pong.cs or Assets/Scripts). A relative path is tried as a folder against the project root, then under Assets/; otherwise as a file under Assets/, then Assets/Scripts/, then against the project root.", Required = true)] string filename,
+        internal static ExitCode ReloadPlayer(CommandContext cmd,
+            [CliArg("filename", "Source .cs file or a folder containing [MethodReload] methods (e.g. Assets/pong.cs or Assets/Scripts)", Required = true)] string filename,
             [CliArg("player", "Target connected player id; -1 = broadcast to all connected players")] int player = -1)
         {
             if (string.IsNullOrWhiteSpace(filename))
@@ -87,9 +75,9 @@ namespace Unity.Pipeline.Editor.Commands
             }
 
             if (isFolder)
-                return await PushFolderOnce(cmd, fullPath, player);
+                return PushFolderOnce(cmd, fullPath, player);
 
-            var (result, summary) = await PushAndWaitAsync(fullPath, player, cmd.CancellationToken);
+            var result = CompileAndSend(fullPath, player, out var summary);
             if (!result.Pushed)
             {
                 cmd.Log.Error(WithDiagnostics(summary, result.Diagnostics));
@@ -103,12 +91,14 @@ namespace Unity.Pipeline.Editor.Commands
 
         /// <summary>Compile and push every reloadable .cs under a folder once, writing one record per
         /// file. Files that don't opt into method reload are skipped (not errors).</summary>
-        private static async Task<ExitCode> PushFolderOnce(CommandContext cmd, string folder, int player)
+        private static ExitCode PushFolderOnce(CommandContext cmd, string folder, int player)
         {
             List<string> files;
             try
             {
-                files = ReloadableFilesUnder(folder);
+                files = Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories)
+                    .Where(FileMentionsMethodReload)
+                    .ToList();
             }
             catch (Exception ex)
             {
@@ -127,7 +117,7 @@ namespace Unity.Pipeline.Editor.Commands
             foreach (var f in files)
             {
                 cmd.CancellationToken.ThrowIfCancellationRequested();
-                var (result, _) = await PushAndWaitAsync(f, player, cmd.CancellationToken);
+                var result = CompileAndSend(f, player, out _);
                 if (result.Pushed)
                     pushed.Add(result.File);
                 else
@@ -144,38 +134,17 @@ namespace Unity.Pipeline.Editor.Commands
             return ExitCode.Failed;
         }
 
-        /// <summary>Compile and push one file, then wait for every target player's ack; the record
-        /// <c>reload_player</c> reports for it.</summary>
-        private static async Task<(PushReloadFileResult result, string summary)> PushAndWaitAsync(
-            string fullPath, int player, CancellationToken cancellationToken)
+        /// <summary>Compile and push one file, as the record <c>reload_player</c> reports it.</summary>
+        private static PushReloadFileResult CompileAndSend(string fullPath, int player, out string summary)
         {
-            var acks = new List<Task<PushAck>>();
-            var ok = DoCompileAndSend(fullPath, player, out var summary, out var diagnostics, acks: acks);
-            if (ok && acks.Count > 0)
-            {
-                await Task.WhenAny(Task.WhenAll(acks), Task.Delay(Timeout.Infinite, cancellationToken));
-                cancellationToken.ThrowIfCancellationRequested();
-                var messages = new List<string>(acks.Count);
-                var notApplied = new List<string>();
-                foreach (var a in acks)
-                {
-                    messages.Add(a.Result.Message);
-                    if (!a.Result.Applied)
-                        notApplied.Add(a.Result.Message);
-                }
-                ok = notApplied.Count == 0;
-                summary += ok
-                    ? "; " + string.Join("; ", messages)
-                    : "; not applied: " + string.Join("; ", notApplied);
-            }
-            var result = new PushReloadFileResult
+            var ok = DoCompileAndSend(fullPath, player, out summary, out var diagnostics);
+            return new PushReloadFileResult
             {
                 File = Path.GetFileName(fullPath),
                 Pushed = ok,
                 Error = ok ? null : summary,
                 Diagnostics = diagnostics
             };
-            return (result, summary);
         }
 
         private static string WithDiagnostics(string message, List<string> diagnostics) =>
@@ -189,7 +158,7 @@ namespace Unity.Pipeline.Editor.Commands
         /// device's build state).</summary>
         internal static void PushChanged(string fullPath, int player)
         {
-            DoCompileAndSend(fullPath, player, out _, out _, useBaseline: true, logToConsole: true);
+            DoCompileAndSend(fullPath, player, out _, out _, useBaseline: true);
         }
 
         /// <summary>Re-push the watched file's/folder's method-reload overrides to one player, compiled
@@ -200,26 +169,28 @@ namespace Unity.Pipeline.Editor.Commands
         {
             if (!isFolder)
             {
-                DoCompileAndSend(fullPath, player, out _, out _, useBaseline: true, logToConsole: true); // logs success and failure itself
+                DoCompileAndSend(fullPath, player, out _, out _, useBaseline: true); // logs success and failure itself
                 return;
             }
 
             List<string> files;
             try
             {
-                files = ReloadableFilesUnder(fullPath);
+                files = Directory.EnumerateFiles(fullPath, "*.cs", SearchOption.AllDirectories)
+                    .Where(FileMentionsMethodReload)
+                    .ToList();
             }
             catch (Exception ex)
             {
-                PipelineLog.Error($"[PushReload] Re-push to player {player} failed — could not enumerate {fullPath}: {ex.Message}");
+                Debug.LogError($"[PushReload] Re-push to player {player} failed — could not enumerate {fullPath}: {ex.Message}");
                 return;
             }
 
             int pushed = 0;
             foreach (var f in files)
-                if (DoCompileAndSend(f, player, out _, out _, useBaseline: true, logToConsole: true))
+                if (DoCompileAndSend(f, player, out _, out _, useBaseline: true))
                     pushed++;
-            PipelineLog.Info($"[PushReload] Re-pushed {pushed}/{files.Count} reloadable file(s) to player {player}.");
+            Debug.Log($"[PushReload] Re-pushed {pushed}/{files.Count} reloadable file(s) to player {player}.");
         }
 
         /// <summary>Preprocessor symbols the target player's copy of this file was compiled with:
@@ -230,23 +201,15 @@ namespace Unity.Pipeline.Editor.Commands
         {
             try
             {
-                var assemblies = new List<(string[] sources, string[] defines)>();
-#if PIPELINE_HAS_GET_PROJECTS
-                foreach (var p in UnityEditor.Compilation.CompilationPipeline
-                    .GetProjects(UnityEditor.Compilation.ProjectTarget.PlayerWithTestAssemblies))
-                    assemblies.Add((p.sourceFileRelativePaths, p.defines));
-#else
-                foreach (var p in UnityEditor.Compilation.CompilationPipeline
-                    .GetAssemblies(UnityEditor.Compilation.AssembliesType.Player))
-                    assemblies.Add((p.sourceFiles, p.defines));
-#endif
+                var assemblies = UnityEditor.Compilation.CompilationPipeline
+                    .GetAssemblies(UnityEditor.Compilation.AssembliesType.Player);
                 var norm = Path.GetFullPath(fullPath).Replace('\\', '/');
                 foreach (var a in assemblies)
-                    foreach (var f in a.sources)
+                    foreach (var f in a.sourceFiles)
                         if (Path.GetFullPath(f).Replace('\\', '/')
                             .Equals(norm, StringComparison.OrdinalIgnoreCase))
                             return a.defines;
-                return assemblies.Count > 0 ? assemblies[0].defines : null;
+                return assemblies.Length > 0 ? assemblies[0].defines : null;
             }
             catch (Exception)
             {
@@ -254,13 +217,12 @@ namespace Unity.Pipeline.Editor.Commands
             }
         }
 
-        /// <summary>Compile the file's overrides and send them to the target player(s). Never throws.</summary>
-        /// <param name="logToConsole">Whether to also report the outcome in the Console: true for the
-        /// method-reload watcher, which discards the return value, so the Console is its only feedback;
-        /// false for a command, whose reply carries it.</param>
-        /// <param name="acks">Receives one ack per player the file was sent or deferred to.</param>
+        /// <summary>Compile the file's overrides and send them to the target player(s). Never throws.
+        /// Failures are logged to the editor console as well as returned: the method-reload watcher
+        /// (Player target) discards the return value, so the console is the only surface where a
+        /// failing watch-mode push is visible at all.</summary>
         private static bool DoCompileAndSend(string fullPath, int player, out string summary, out List<string> diagnostics,
-            bool useBaseline = false, bool logToConsole = false, List<Task<PushAck>> acks = null)
+            bool useBaseline = false)
         {
             diagnostics = null;
             try
@@ -281,8 +243,7 @@ namespace Unity.Pipeline.Editor.Commands
                 if (useBaseline && FileIsUpToDate(fullPath, playerDefines, mustReload))
                 {
                     summary = "up to date — every [MethodReload] method matches the watch-start baseline; nothing pushed";
-                    if (logToConsole)
-                        PipelineLog.Info($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
+                    Debug.Log($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
                     return true;
                 }
 
@@ -299,8 +260,7 @@ namespace Unity.Pipeline.Editor.Commands
                 if (compiled.AllUpToDate)
                 {
                     summary = "up to date — every [MethodReload] method matches the watch-start baseline; nothing pushed";
-                    if (logToConsole)
-                        PipelineLog.Info($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
+                    Debug.Log($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
                     return true;
                 }
                 if (!compiled.Success)
@@ -309,10 +269,9 @@ namespace Unity.Pipeline.Editor.Commands
                     var details = diagnostics != null && diagnostics.Count > 0
                         ? ":\n- " + string.Join("\n- ", diagnostics)
                         : "";
-                    if (logToConsole)
-                        PipelineLog.Error($"[PushReload] {Path.GetFileName(fullPath)}: {summary}{details}");
+                    Debug.LogError($"[PushReload] {Path.GetFileName(fullPath)}: {summary}{details}");
                     TrySendNotice(PipelineMethodReloadConnect.ReloadFailedMsg,
-                        $"{Path.GetFileName(fullPath)}: {summary}{(logToConsole ? " (details in the editor console)" : "")}", player);
+                        $"{Path.GetFileName(fullPath)}: {summary} (details in the editor console)", player);
                     return false;
                 }
 
@@ -328,23 +287,20 @@ namespace Unity.Pipeline.Editor.Commands
                     foreach (var member in unbound)
                         diagnostics.Add($"binding: host member '{member}' is not registered and will " +
                             "throw if the reloaded code reaches it");
-                    if (logToConsole)
-                        PipelineLog.Warning($"[PushReload] {Path.GetFileName(fullPath)}: {unbound.Count} host " +
-                            $"member(s) referenced by the override are not in the interpreter binding and will " +
-                            $"throw if reached: {string.Join(", ", unbound)}. Types outside the standard " +
-                            "surface and demand-time auto-bind are not callable from pushed overrides; BCL " +
-                            "members outside the standard surface need an explicit AllowBcl shim.");
+                    Debug.LogWarning($"[PushReload] {Path.GetFileName(fullPath)}: {unbound.Count} host " +
+                        $"member(s) referenced by the override are not in the interpreter binding and will " +
+                        $"throw if reached: {string.Join(", ", unbound)}. Types outside the standard " +
+                        "surface and demand-time auto-bind are not callable from pushed overrides; BCL " +
+                        "members outside the standard surface need an explicit AllowBcl shim.");
                 }
                 if (validationNote != null)
-                    if (logToConsole)
-                        PipelineLog.Warning($"[PushReload] {Path.GetFileName(fullPath)}: binding validation note: {validationNote}");
+                    Debug.LogWarning($"[PushReload] {Path.GetFileName(fullPath)}: binding validation note: {validationNote}");
 
                 var players = EditorConnection.instance.ConnectedPlayers;
                 if (players == null || players.Count == 0)
                 {
                     summary = "no player connected (run a Development Build with Autoconnect Profiler)";
-                    if (logToConsole)
-                        PipelineLog.Warning($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
+                    Debug.LogWarning($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
                     return false;
                 }
 
@@ -359,9 +315,7 @@ namespace Unity.Pipeline.Editor.Commands
                 {
                     if (player >= 0 && target.playerId != player) continue;
                     matched++;
-                    var status = PushSigner.PushOrDefer(target.playerId, payload, desc, out var ack);
-                    acks?.Add(ack);
-                    switch (status)
+                    switch (PushSigner.PushOrDefer(target.playerId, payload, desc))
                     {
                         case PushSendStatus.Sent: sent++; break;
                         case PushSendStatus.Deferred: deferred++; break;
@@ -372,8 +326,7 @@ namespace Unity.Pipeline.Editor.Commands
                 if (matched == 0)
                 {
                     summary = $"player {player} is not connected";
-                    if (logToConsole)
-                        PipelineLog.Warning($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
+                    Debug.LogWarning($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
                     return false;
                 }
 
@@ -388,16 +341,14 @@ namespace Unity.Pipeline.Editor.Commands
                           (failedSends > 0 ? $"; {failedSends} failed (see console)" : "") +
                           (compiled.UpToDateMethods.Count > 0 ? $"; {compiled.UpToDateMethods.Count} method(s) up to date, left compiled" : "") +
                           (unbound.Count > 0 ? $"; {unbound.Count} binding warning(s) — see diagnostics" : "") +
-                          (logToConsole ? " (ack async)" : "");
-                if (logToConsole)
-                    PipelineLog.Info($"[PushReload] {summary}");
+                          " (ack async)";
+                Debug.Log($"[PushReload] {summary}");
                 return failedSends == 0;
             }
             catch (Exception ex)
             {
                 summary = $"push error: {ex.Message}";
-                if (logToConsole)
-                    PipelineLog.Error($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
+                Debug.LogError($"[PushReload] {Path.GetFileName(fullPath)}: {summary}");
                 TrySendNotice(PipelineMethodReloadConnect.ReloadFailedMsg,
                     $"{Path.GetFileName(fullPath)}: {summary}", player);
                 return false;
@@ -424,15 +375,11 @@ namespace Unity.Pipeline.Editor.Commands
             EditorConnection.instance.Initialize();
             if (s_Registered) return;
             EditorConnection.instance.Register(PipelineMethodReloadConnect.ResultMsg, OnResult);
-            EditorConnection.instance.RegisterDisconnection(OnPlayerDisconnected);
             s_Registered = true;
         }
 
-        internal static void Unregister()
+        private static void Unregister()
         {
-            foreach (var pending in s_PendingAcks)
-                pending.Completion.TrySetResult(new PushAck(false,
-                    $"{pending.Desc}: the Editor reloaded its domain before the player's ack arrived"));
             s_PendingAcks.Clear();
             if (s_AckPumpHooked)
             {
@@ -440,84 +387,60 @@ namespace Unity.Pipeline.Editor.Commands
                 s_AckPumpHooked = false;
             }
             if (!s_Registered) return;
-            try
-            {
-                EditorConnection.instance.Unregister(PipelineMethodReloadConnect.ResultMsg, OnResult);
-                EditorConnection.instance.UnregisterDisconnection(OnPlayerDisconnected);
-            }
+            try { EditorConnection.instance.Unregister(PipelineMethodReloadConnect.ResultMsg, OnResult); }
             catch { /* connection may already be gone during teardown */ }
             s_Registered = false;
         }
 
         // EditorConnection callbacks are dispatched on the main thread, same as the update pump —
         // no locking needed around s_PendingAcks.
-        internal static void OnResult(MessageEventArgs args)
+        private static void OnResult(MessageEventArgs args)
         {
-            var index = s_PendingAcks.FindIndex(p => p.PlayerId == args.playerId);
-            var pending = index >= 0 ? s_PendingAcks[index] : null;
-            if (pending != null)
-                s_PendingAcks.RemoveAt(index);
+            if (s_PendingAcks.Count > 0)
+                s_PendingAcks.RemoveAt(0);
             if (PipelineMethodReloadConnect.TryDecodeResult(args.data, out var ok, out var message))
             {
-                pending?.Completion.TrySetResult(new PushAck(ok, $"player {args.playerId}: {message}"));
                 // A pre-signing player build cannot parse a signed envelope and acks it as malformed
                 // — name the actual fix instead of leaving a mystery.
                 var hint = !ok && message != null && message.Contains("malformed method-reload push")
                     ? " (if this player build predates push signing, rebuild it with the current com.unity.pipeline package)"
                     : "";
-                var ack = $"[PushReload] Player ack: {(ok ? "OK" : "FAILED")} — {message}{hint}";
-                if (ok)
-                    PipelineLog.Info(ack);
-                else
-                    PipelineLog.Warning(ack);
+                Debug.Log($"[PushReload] Player ack: {(ok ? "OK" : "FAILED")} — {message}{hint}");
             }
             else
-            {
-                PipelineLog.Warning("[PushReload] Received a player ack that could not be decoded.");
-                pending?.Completion.TrySetResult(new PushAck(false, $"player {args.playerId}: undecodable ack"));
-            }
+                Debug.LogWarning("[PushReload] Received a player ack that could not be decoded.");
         }
 
-        internal static void OnPlayerDisconnected(int playerId)
-        {
-            s_PendingAcks.RemoveAll(p => p.TimedOut && p.PlayerId == playerId);
-        }
-
-        /// <summary>Expects the ack for a push <see cref="PushSigner"/> just sent to one player; the task
-        /// completes with that ack, or fails when none arrives in time.</summary>
-        internal static Task<PushAck> TrackAck(int playerId, string desc)
+        /// <summary>One expected-ack slot for a push <see cref="PushSigner"/> just sent.</summary>
+        internal static void TrackAck(string desc)
         {
             EnsureRegistered();
-            var pending = new PendingAck
-            {
-                Deadline = EditorApplication.timeSinceStartup + AckTimeoutSeconds,
-                PlayerId = playerId,
-                Desc = desc,
-            };
-            s_PendingAcks.Add(pending);
+            TrackExpectedAcks(1, desc);
+        }
+
+        private static void TrackExpectedAcks(int count, string desc)
+        {
+            double deadline = EditorApplication.timeSinceStartup + AckTimeoutSeconds;
+            for (int i = 0; i < count; i++)
+                s_PendingAcks.Add((deadline, desc));
             if (!s_AckPumpHooked)
             {
                 EditorApplication.update += PumpPendingAcks;
                 s_AckPumpHooked = true;
             }
-            return pending.Completion.Task;
         }
 
-        private static void PumpPendingAcks() => ExpirePendingAcks(EditorApplication.timeSinceStartup);
-
-        internal static void ExpirePendingAcks(double now)
+        private static void PumpPendingAcks()
         {
+            double now = EditorApplication.timeSinceStartup;
             for (int i = s_PendingAcks.Count - 1; i >= 0; i--)
             {
-                var pending = s_PendingAcks[i];
-                if (pending.TimedOut || now < pending.Deadline) continue;
-                var message = $"No player ack for {pending.Desc} within {AckTimeoutSeconds:0}s — " +
-                    "is the player still connected, and does it have the runtime Pipeline enabled?";
-                PipelineLog.Warning("[PushReload] " + message);
-                pending.Completion.TrySetResult(new PushAck(false, message));
-                pending.TimedOut = true;
+                if (now < s_PendingAcks[i].deadline) continue;
+                Debug.LogWarning($"[PushReload] No player ack for {s_PendingAcks[i].desc} within {AckTimeoutSeconds:0}s — " +
+                    "is the player still connected, and does it have the runtime Pipeline enabled?");
+                s_PendingAcks.RemoveAt(i);
             }
-            if (s_PendingAcks.TrueForAll(p => p.TimedOut))
+            if (s_PendingAcks.Count == 0)
             {
                 EditorApplication.update -= PumpPendingAcks;
                 s_AckPumpHooked = false;
@@ -617,17 +540,6 @@ namespace Unity.Pipeline.Editor.Commands
                 }
             lines.Add(key + '\u001f' + string.Join(";", set));
             SessionState.SetString(SkPushedMethods, string.Join("\n", lines));
-        }
-
-        private static List<string> ReloadableFilesUnder(string folder)
-        {
-            var files = new List<string>();
-            foreach (var file in Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories))
-            {
-                if (FileMentionsMethodReload(file))
-                    files.Add(file);
-            }
-            return files;
         }
 
         // Cheap opt-in filter shared with EditorMethodReloadWatcher: a file that never mentions

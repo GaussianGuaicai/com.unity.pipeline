@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace Unity.Pipeline.Commands
 {
@@ -136,17 +137,7 @@ namespace Unity.Pipeline.Commands
                 }
                 else if (TryReadValue(arguments, ref i, FieldsOption, out var list))
                 {
-                    List<string> names = null;
-                    if (list != null)
-                    {
-                        names = new List<string>();
-                        foreach (var name in list.Split(','))
-                        {
-                            var trimmed = name.Trim();
-                            if (trimmed.Length > 0)
-                                names.Add(trimmed);
-                        }
-                    }
+                    var names = list?.Split(',').Select(name => name.Trim()).Where(name => name.Length > 0).ToList();
                     if (names == null || names.Count == 0)
                         throw new ArgumentException($"{FieldsOption} takes the fields to write, comma-separated, such as {FieldsOption} name,path.");
                     fields = names;
@@ -170,14 +161,6 @@ namespace Unity.Pipeline.Commands
 
             format = picked ?? OutputFormat.Human;
             return rest;
-        }
-
-        /// <summary>Whether <paramref name="arguments"/> pick JSON.</summary>
-        /// <exception cref="ArgumentException">An option is malformed; the executor refuses such a request before it looks the command up.</exception>
-        internal static bool AsksForJson(IReadOnlyList<string> arguments)
-        {
-            ReadOptions(arguments, out _, out _, out var format, out _);
-            return format == OutputFormat.Json;
         }
 
         /// <summary>
@@ -303,38 +286,10 @@ namespace Unity.Pipeline.Commands
         public CommandInput In { get; }
 
         /// <summary>Takes what the command's run produces.</summary>
-        public TextWriter Out { get; private set; }
+        public TextWriter Out { get; }
 
         /// <summary>Takes why the command failed.</summary>
-        public TextWriter Error { get; private set; }
-
-        BoundedTeeWriter m_OutCopy;
-        BoundedTeeWriter m_ErrorCopy;
-
-        /// <summary>
-        /// Keeps a copy of the first <paramref name="maxChars"/> characters written to
-        /// <see cref="Out"/> and <see cref="Error"/>, which still reach the client unchanged. Call
-        /// before the command runs.
-        /// </summary>
-        internal void CaptureOutput(int maxChars)
-        {
-            m_OutCopy = new BoundedTeeWriter(Out, maxChars);
-            m_ErrorCopy = new BoundedTeeWriter(Error, maxChars);
-            Out = TextWriter.Synchronized(m_OutCopy);
-            Error = TextWriter.Synchronized(m_ErrorCopy);
-        }
-
-        /// <summary>What was written to <see cref="Out"/>, up to the cap; null when not captured.</summary>
-        internal string CapturedOut => m_OutCopy?.Captured;
-
-        /// <summary>Whether <see cref="Out"/> got more than the capture kept.</summary>
-        internal bool OutTruncated => m_OutCopy?.Truncated == true;
-
-        /// <summary>What was written to <see cref="Error"/>, up to the cap; null when not captured.</summary>
-        internal string CapturedError => m_ErrorCopy?.Captured;
-
-        /// <summary>Whether <see cref="Error"/> got more than the capture kept.</summary>
-        internal bool ErrorTruncated => m_ErrorCopy?.Truncated == true;
+        public TextWriter Error { get; }
 
         /// <summary>
         /// Takes bytes for <see cref="Out"/> as they are, in order with its text, when the client's

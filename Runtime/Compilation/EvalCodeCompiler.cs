@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-#if UNITY_EDITOR || (UNITY_STANDALONE && !ENABLE_IL2CPP)
+#if UNITY_EDITOR || UNITY_STANDALONE
 using UnityPipeline.Microsoft.CodeAnalysis;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp;
 #endif
@@ -18,12 +18,11 @@ namespace Unity.Pipeline.Compilation
     /// <summary>
     /// C# code evaluation service using shared Roslyn compilation infrastructure.
     /// Compiles a snippet as a C# script, runs it, awaits it, and serializes its result.
-    /// Supports the Editor and Mono desktop development builds: an IL2CPP player can neither
-    /// compile (it has no assemblies to reference) nor load the compiled code.
+    /// Supports both Editor and Runtime compilation for desktop development builds.
     /// </summary>
     static class EvalCodeCompiler
     {
-#if UNITY_EDITOR || (UNITY_STANDALONE && (DEBUG || UNITY_INCLUDE_INSTRUMENTATION || ENABLE_PROFILER) && !ENABLE_IL2CPP)
+#if UNITY_EDITOR || (UNITY_STANDALONE && DEBUG)
 
         // The snippet follows a two-line preamble: the Object alias line, then `#line 1` so stack
         // traces count the snippet's own lines. Diagnostics report raw lines, so subtracting one
@@ -79,10 +78,7 @@ namespace Unity.Pipeline.Compilation
                     break;
 
                 (addedUsings ??= new List<string>()).AddRange(resolution.Namespaces);
-                var scriptUsings = new List<string>(request.ScriptUsings.Length + resolution.Namespaces.Count);
-                scriptUsings.AddRange(request.ScriptUsings);
-                scriptUsings.AddRange(resolution.Namespaces);
-                request.ScriptUsings = scriptUsings.ToArray();
+                request.ScriptUsings = request.ScriptUsings.Concat(resolution.Namespaces).ToArray();
                 compilation = RoslynCompilationService.Compile(request);
             }
 
@@ -156,13 +152,10 @@ namespace Unity.Pipeline.Compilation
         /// </summary>
         internal static string SummarizeErrors(List<DiagnosticInfo> diagnostics)
         {
-            var sb = new StringBuilder("Code compilation failed:");
-            foreach (var d in diagnostics)
-            {
-                if (d.Severity == "error")
-                    sb.Append($"\n  line {d.Line}, col {d.Column}: error {d.Id}: {d.Message}");
-            }
-            return sb.ToString();
+            var errors = diagnostics
+                .Where(d => d.Severity == "error")
+                .Select(d => $"\n  line {d.Line}, col {d.Column}: error {d.Id}: {d.Message}");
+            return "Code compilation failed:" + string.Concat(errors);
         }
 
         static CompilationRequest BuildRequest(string userCode, string assemblyName, bool isEditorContext, bool dryRun)
@@ -196,15 +189,9 @@ namespace Unity.Pipeline.Compilation
             };
         }
 
-        static bool DeclaresObjectAlias(string userCode)
-        {
-            foreach (var u in CSharpSyntaxTree.ParseText(userCode, k_ScriptParseOptions).GetCompilationUnitRoot().Usings)
-            {
-                if (u.Alias?.Name.Identifier.ValueText == "Object")
-                    return true;
-            }
-            return false;
-        }
+        static bool DeclaresObjectAlias(string userCode) =>
+            CSharpSyntaxTree.ParseText(userCode, k_ScriptParseOptions).GetCompilationUnitRoot().Usings
+                .Any(u => u.Alias?.Name.Identifier.ValueText == "Object");
 
         /// <summary>
         /// Serialize result for JSON response.
@@ -245,7 +232,7 @@ namespace Unity.Pipeline.Compilation
 #else
         /// <summary>
         /// Runtime compilation not supported on this platform.
-        /// Mono desktop development builds only (Windows/Mac/Linux).
+        /// Desktop development builds only (Windows/Mac/Linux).
         /// </summary>
         /// <param name="code">Unused on this build.</param>
         /// <param name="stopwatch">Unused on this build.</param>
@@ -260,7 +247,7 @@ namespace Unity.Pipeline.Compilation
             return Task.FromResult(EvalResponse.EvalFailure(
                 EvalResponse.UnsupportedPlatformCode,
                 "Platform Not Supported",
-                "Runtime code compilation is only supported in the Editor and in Mono desktop development builds (Windows/Mac/Linux)."));
+                "Runtime code compilation only supported on Desktop development builds"));
         }
 #endif
     }

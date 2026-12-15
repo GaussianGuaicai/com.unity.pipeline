@@ -4,8 +4,26 @@ using UnityEditor;
 namespace Unity.Pipeline.Editor.Authoring
 {
     /// <summary>
-    /// Groups the Undo operations registered during its lifetime into a single Editor Undo step.
-    /// AssetDatabase operations are not undoable, so it covers only scene and object mutations.
+    /// <para>
+    /// Groups all Undo operations registered during its lifetime into a single, collapsible Editor
+    /// Undo step, so a multi-step agent action reverts as one. Register mutations inside the scope
+    /// with Undo.RegisterCreatedObjectUndo / RegisterCompleteObjectUndo / etc.
+    /// </para>
+    ///
+    /// <code>
+    /// using (new AuthoringUndoScope("Create Enemy"))
+    /// {
+    ///     var go = new GameObject("Enemy");
+    ///     Undo.RegisterCreatedObjectUndo(go, "Create Enemy");
+    ///     // ... further registered mutations collapse into the same step
+    /// }
+    /// </code>
+    ///
+    /// <para>
+    /// NOTE: minimal seed for the shared safety policy (CAT-2509). AssetDatabase operations
+    /// (folder/asset creation, import) are NOT part of Unity's Undo system, so this scope only
+    /// affects scene/object mutations.
+    /// </para>
     /// </summary>
     public sealed class AuthoringUndoScope : IDisposable
     {

@@ -1,3 +1,4 @@
+#if UNITY_6000_0_OR_NEWER
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -7,8 +8,7 @@ namespace Unity.Pipeline.Editor.Previews
 {
     /// <summary>
     /// Creates a preview build profile: a build profile for the active platform whose only scene is the
-    /// preview scene. The preview player is built from it, and the importers build previews for its
-    /// platform and strip them for its scenes.
+    /// preview scene. The preview player is built from it, and the importers strip previews for its scenes.
     /// </summary>
     static class PreviewBuildProfileSetup
     {
@@ -20,7 +20,7 @@ namespace Unity.Pipeline.Editor.Previews
             var scenePath = SceneManager.GetActiveScene().path;
             if (string.IsNullOrEmpty(scenePath))
             {
-                PipelineLog.Error("Scene Preview: open and save the preview scene, then create the preview build profile.");
+                Debug.LogError("Scene Preview: open and save the preview scene, then create the preview build profile.");
                 return null;
             }
             return Create(scenePath, DefaultAssetPath);
@@ -45,9 +45,10 @@ namespace Unity.Pipeline.Editor.Previews
             AssetDatabase.Refresh();
             var path = AssetDatabase.GenerateUniqueAssetPath(assetPath);
             AssetDatabase.CreateAsset(profile, path);
-            AssetDatabase.SaveAssetIfDirty(profile);
-            PipelineLog.Info($"Scene Preview: created a {target} preview build profile for '{scenePath}' at '{path}'.");
+            AssetDatabase.SaveAssets();
+            Debug.Log($"Scene Preview: created a {target} preview build profile for '{scenePath}' at '{path}'.");
             return path;
         }
     }
 }
+#endif

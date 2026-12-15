@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using Unity.Pipeline.Models;
 using Unity.Pipeline.Threading;
+using UnityEngine;
 
 namespace Unity.Pipeline.Commands
 {
@@ -41,7 +43,7 @@ namespace Unity.Pipeline.Commands
         readonly Action<CommandExecutionInfo> m_OnEnded;
 
         /// <param name="dispatcher">Runs the commands that need the main thread; its owner pumps it.</param>
-        /// <param name="onEnded">Told about each execution once it ends, whether or not it started.</param>
+        /// <param name="onEnded">Told about each execution that ran, once it ends.</param>
         public DefaultCommandQueue(Dispatcher dispatcher, Action<CommandExecutionInfo> onEnded)
         {
             m_Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
@@ -50,18 +52,6 @@ namespace Unity.Pipeline.Commands
 
         /// <summary>The progress of the execution running now (see CliProgress).</summary>
         internal CliProgressState Progress { get; } = new CliProgressState();
-
-        /// <summary>
-        /// Says what is holding commands up, such as an open modal dialog, or returns null when
-        /// nothing is. Put before a timeout's message. Called from any thread.
-        /// </summary>
-        internal Func<string> DescribeTimeoutCause { get; set; }
-
-        string WithTimeoutCause(string message)
-        {
-            var cause = DescribeTimeoutCause?.Invoke();
-            return string.IsNullOrEmpty(cause) ? message : $"{cause} {message}";
-        }
 
         /// <summary>How many executions wait or run, for <see cref="MaxCommands"/>.</summary>
         int m_Count;
@@ -127,8 +117,6 @@ namespace Unity.Pipeline.Commands
             if (!m_Dispatcher.IsMainThread())
                 throw new InvalidOperationException(
                     "DispatchOnMainThread must be called on the main thread.");
-
-            CommandLineBinder.ThrowIfUnknownParameters(command, parametersJson);
 
             var parameters = BasePipelineServer.ExtractCommandParameters(command, parametersJson, out var conversionError);
 
@@ -266,17 +254,6 @@ namespace Unity.Pipeline.Commands
             }
         }
 
-        static object[] CopyArguments(IReadOnlyList<object> arguments)
-        {
-            if (arguments == null)
-                return null;
-
-            var copy = new object[arguments.Count];
-            for (var i = 0; i < copy.Length; i++)
-                copy[i] = arguments[i];
-            return copy;
-        }
-
         /// <summary>
         /// The timeout of a request, resolved before it queues so it also bounds the wait at the
         /// gate. A <c>timeout</c> parameter the command would reject counts as the default
@@ -289,9 +266,9 @@ namespace Unity.Pipeline.Commands
 
             try
             {
-                return PipelineTimeout.Resolve(command, null, CopyArguments(arguments));
+                return PipelineTimeout.Resolve(command, null, arguments?.ToArray());
             }
-            catch (InvalidUsageException)
+            catch (ArgumentException)
             {
                 return PipelineTimeout.DefaultTimeout;
             }
@@ -299,7 +276,7 @@ namespace Unity.Pipeline.Commands
 
         /// <summary>
         /// Runs one execution under the gate and ends it: writes what the command returned to
-        /// the request's Out, or why it failed to its Error, reports it once it ended, and then lets
+        /// the request's Out, or why it failed to its Error, reports it once it ran, and then lets
         /// its awaiters go on. A cancellation requested while it waits ends it at once, unstarted;
         /// a running command is only cooperatively cancellable (see PipelineCancellation). Never
         /// throws. An immediate command runs at once, outside the gate, and leaves the progress to
@@ -329,15 +306,8 @@ namespace Unity.Pipeline.Commands
                         StdStreams std = null;
                         try
                         {
-                            try
-                            {
-                                output = new ResultWriter(request);
-                                std = new StdStreams(request);
-                            }
-                            catch (ArgumentException e)
-                            {
-                                throw new InvalidUsageException(e.Message);
-                            }
+                            output = new ResultWriter(request);
+                            std = new StdStreams(request);
                             var returned = await Invoke(command, arguments, request.Timeout, arrivalTimestamp, execution, output, std);
                             if (execution.CancellationRequested)
                             {
@@ -372,9 +342,8 @@ namespace Unity.Pipeline.Commands
                                     execution.ReturnedFailure = failure;
                             }
                         }
-                        catch (Exception caught)
+                        catch (Exception ex)
                         {
-                            var ex = Unwrap(caught);
                             // The command layer wraps what a command throws (an
                             // OperationCanceledException from PipelineCancellation surfaces as a
                             // wrapped execution failure) — after a cancellation request, any failure
@@ -387,23 +356,16 @@ namespace Unity.Pipeline.Commands
                                 execution.TimeOut();
                             if (result != ProtocolExitCode.Cancelled)
                             {
-                                // The queue's own timeout and a rejected input explain themselves; anything else
-                                // the command threw is a bug, reported whole (QUEUE-004, QUEUE-009).
-                                var message = result == ProtocolExitCode.TimedOut ? WithTimeoutCause(ex.Message)
-                                    : result == ProtocolExitCode.InvalidUsage ? ex.Message
-                                    : ex.ToString();
                                 // An exit-code command that throws fails as if it had logged the error
                                 // itself: labelled, in the --log-format the user picked.
                                 if (command.ReturnsExitCode && std != null)
-                                    LogError(execution, std, message);
+                                    LogError(execution, std, ex.Message);
                                 else
-                                    WriteError(execution, request, message);
+                                    WriteError(execution, request, ex.Message);
                             }
                         }
                         finally
                         {
-                            if (result == ProtocolExitCode.Cancelled && std != null)
-                                LogCancelled(execution, std, command);
                             // A command the queue stopped waiting for may still run: what it
                             // writes from now on is dropped, never sent after its exit.
                             output?.Complete();
@@ -429,15 +391,14 @@ namespace Unity.Pipeline.Commands
                     if (!acquired)
                     {
                         result = ProtocolExitCode.TimedOut;
-                        WriteError(execution, request,
-                            WithTimeoutCause(new PipelineTimeoutException(command.FullName, queueTimeout, started: false).Message));
+                        WriteError(execution, request, new PipelineTimeoutException(command.FullName, queueTimeout, started: false).Message);
                     }
                 }
                 catch (Exception ex)
                 {
                     // A failure of the queue itself must be recorded, never thrown: the run is detached,
                     // and its awaiters wait for its result.
-                    PipelineLog.Error($"Running {command.FullName} ({execution.Id}) failed: {ex}");
+                    Debug.LogError($"Running {command.FullName} ({execution.Id}) failed: {ex.Message}");
                     result = ProtocolExitCode.Failed;
                     WriteError(execution, request, ex.Message);
                 }
@@ -451,10 +412,12 @@ namespace Unity.Pipeline.Commands
                     }
                 }
 
-                // Only once the command's real result is known.
-                m_OnEnded(CommandExecutionInfo.ForExecution(request, command, execution.Parameters, result,
-                    timer.ElapsedMilliseconds, CommandExecutionInfo.FailureKindOf(result, execution.ReturnedFailure?.ErrorCode ?? execution.EvalDetails?.FailureKind),
-                    execution.EvalDetails, started: ran));
+                // Only once the command's real result is known; an execution that never started
+                // reports nothing.
+                if (ran)
+                    m_OnEnded(CommandExecutionInfo.ForExecution(request, command, execution.Parameters, result == ProtocolExitCode.Success,
+                        timer.ElapsedMilliseconds, CommandExecutionInfo.FailureKindOf(result, execution.ReturnedFailure?.ErrorCode ?? execution.EvalDetails?.FailureKind),
+                        execution.EvalDetails));
             }
             finally
             {
@@ -473,11 +436,11 @@ namespace Unity.Pipeline.Commands
         {
             try
             {
-                request.Error.Write(message + "\n");
+                request.Error.WriteLine(message);
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Couldn't write why {execution.Command} ({execution.Id}) failed: {ex.Message}");
+                Debug.LogWarning($"Couldn't write why {execution.Command} ({execution.Id}) failed: {ex.Message}");
             }
         }
 
@@ -490,20 +453,7 @@ namespace Unity.Pipeline.Commands
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Couldn't write why {execution.Command} ({execution.Id}) failed: {ex.Message}");
-            }
-        }
-
-        /// <summary>Logs, at info, that a started command ended Cancelled.</summary>
-        static void LogCancelled(CommandExecution execution, StdStreams std, CommandInfo command)
-        {
-            try
-            {
-                std.Log(CommandLogLevel.Info, $"Command '{command.FullName}' cancelled.");
-            }
-            catch (Exception ex)
-            {
-                PipelineLog.Warning($"Couldn't write that {execution.Command} ({execution.Id}) was cancelled: {ex.Message}");
+                Debug.LogWarning($"Couldn't write why {execution.Command} ({execution.Id}) failed: {ex.Message}");
             }
         }
 
@@ -512,20 +462,6 @@ namespace Unity.Pipeline.Commands
         {
             var message = string.IsNullOrEmpty(failed.Error) ? "Unknown error" : failed.Error;
             return string.IsNullOrEmpty(failed.ErrorDetails) ? message : $"{message}. {failed.ErrorDetails}";
-        }
-
-        /// <summary>What a command threw, without the reflection and task wrappers around it, whose own messages say nothing.</summary>
-        static Exception Unwrap(Exception ex)
-        {
-            while (true)
-            {
-                if (ex is System.Reflection.TargetInvocationException { InnerException: { } tieInner })
-                    ex = tieInner;
-                else if (ex is AggregateException { InnerExceptions: { Count: 1 } } aggregate)
-                    ex = aggregate.InnerExceptions[0];
-                else
-                    return ex;
-            }
         }
 
         /// <summary>How a command that threw ended.</summary>
@@ -544,9 +480,6 @@ namespace Unity.Pipeline.Commands
                     return ProtocolExitCode.Cancelled;
                 // A command that finds its own arguments wrong, which the executor's conversion
                 // couldn't tell.
-                case InvalidUsageException _:
-                    return ProtocolExitCode.InvalidUsage;
-                // Deprecated: kept until the next major version, which ends it as Failed (QUEUE-009).
                 case ArgumentException _:
                     return ProtocolExitCode.InvalidUsage;
                 default:
@@ -572,7 +505,7 @@ namespace Unity.Pipeline.Commands
             var context = new CommandExecutionContext(Progress, m_Dispatcher, execution, DispatchOnMainThread, output, std);
 
             // A copy, since the command's timeout parameter is written into it.
-            var parameters = CopyArguments(arguments) ?? Array.Empty<object>();
+            var parameters = arguments?.ToArray() ?? Array.Empty<object>();
 
             var effectiveTimeout = PipelineTimeout.Resolve(command, timeout, parameters);
             var start = arrivalTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
@@ -612,6 +545,7 @@ namespace Unity.Pipeline.Commands
                 }
                 else
                 {
+                    // Execute on background thread
                     raw = await WithinTimeout(Task.Run(() => InvokeDirect(context, command, parameters)),
                         command, effectiveTimeout, start);
                 }
@@ -713,13 +647,32 @@ namespace Unity.Pipeline.Commands
             }
             catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException != null)
             {
-                // Rethrow what the command threw, with its own stack, so callers classify and report it, not reflection's wrapper.
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(Unwrap(tie.InnerException)).Throw();
-                throw;
+                // Reflection wraps the command's own exception in a TargetInvocationException; surface
+                // the inner message so callers (and agents) get an actionable error instead of the
+                // generic "Exception has been thrown by the target of an invocation."
+                var inner = tie.InnerException;
+                // A command that stops because its execution was cancelled isn't failing: let it end
+                // Cancelled, unlogged. The token is also cancelled once the execution timed out
+                // (CommandExecution.TimeOut), unlike CommandExecution.CancellationRequested, which
+                // only a client's request sets; either way the command was told to stop. Any other OperationCanceledException (an HTTP or timer timeout
+                // nobody asked for) is a failure like any other, with its message.
+                if (inner is OperationCanceledException && context.CancellationToken.IsCancellationRequested)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(inner).Throw();
+
+                Debug.LogError($"Command '{command.FullName}' failed: {inner.Message}");
+
+                // Preserve validation-oriented exceptions so the exec handler's dedicated
+                // catch (ArgumentException) classifies them as "Parameter Validation Failed" rather than
+                // collapsing them into "Command Execution Failed", and timeouts so they answer as
+                // TIMEOUT. Rethrow the original with its stack.
+                if (inner is ArgumentException || inner is TimeoutException)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(inner).Throw();
+
+                throw new InvalidOperationException($"Command '{command.FullName}' failed: {inner.Message}", inner);
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"Invoking {command.FullName} failed: {ex}");
+                Debug.LogError($"Command execution failed: {ex.Message}");
                 throw new InvalidOperationException($"Command '{command.FullName}' failed: {ex.Message}", ex);
             }
         }

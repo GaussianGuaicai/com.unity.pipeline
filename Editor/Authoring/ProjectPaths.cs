@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEditor.PackageManager;
 using UnityEngine;
@@ -22,6 +23,8 @@ namespace Unity.Pipeline.Editor.Authoring
     ///   <see cref="ResolveReference"/>, for paths that only name an existing asset, applies the same
     ///   normalization without the confinement.
     /// - "../" traversal and writes outside the project root are always rejected.
+    ///
+    /// NOTE: minimal seed for the shared safety policy (CAT-2509).
     /// </summary>
     public static class ProjectPaths
     {
@@ -167,7 +170,7 @@ namespace Unity.Pipeline.Editor.Authoring
 
             normalized = normalized.TrimStart('/');
 
-            if (Array.IndexOf(normalized.Split('/'), "..") >= 0)
+            if (normalized.Split('/').Contains(".."))
             {
                 error = $"Path '{path}' must not contain '..'.";
                 return null;
@@ -196,7 +199,7 @@ namespace Unity.Pipeline.Editor.Authoring
             }
 
             var normalized = value.Replace('\\', '/').Trim().TrimStart('/').TrimEnd('/');
-            if (Array.IndexOf(normalized.Split('/'), "..") >= 0)
+            if (normalized.Split('/').Contains(".."))
             {
                 error = $"Authoring root '{value}' must not contain '..'.";
                 return null;

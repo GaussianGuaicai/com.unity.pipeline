@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Reflection;
 using Unity.Pipeline.Commands;
 using UnityEditor;
@@ -6,6 +7,14 @@ using UnityEngine;
 
 namespace Unity.Pipeline.Editor.Commands.Scripts
 {
+    /// <summary>
+    /// Resolves an agent-supplied type name (or a <see cref="MonoScript"/> reference) to a compiled
+    /// <see cref="Type"/>, searching the currently-loaded assemblies.
+    ///
+    /// This is the heart of the compile-aware behaviour for CLI-195: a script that was just created
+    /// has no compiled type until a domain reload runs, so resolution here will fail until the agent
+    /// recompiles. Callers translate that failure into a clear, recoverable error rather than a crash.
+    /// </summary>
     static class ScriptTypeResolver
     {
         /// <summary>
@@ -117,10 +126,10 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
                 }
                 catch (ReflectionTypeLoadException ex)
                 {
-                    types = ex.Types;
+                    types = ex.Types.Where(t => t != null).ToArray();
                 }
 
-                var hit = Array.Find(types, t => t != null && t.Name == name);
+                var hit = types.FirstOrDefault(t => t != null && t.Name == name);
                 if (hit != null)
                     return hit;
             }
@@ -138,7 +147,7 @@ namespace Unity.Pipeline.Editor.Commands.Scripts
             if (assembly.IsDynamic)
                 return true;
 
-            var name = PipelineUtils.GetAssemblyName(assembly);
+            var name = assembly.GetName().Name;
             if (string.IsNullOrEmpty(name))
                 return false;
 

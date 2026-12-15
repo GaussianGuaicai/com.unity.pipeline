@@ -1,6 +1,8 @@
+#if UNITY_6000_0_OR_NEWER
 using System;
 using System.IO;
 using UnityEditor;
+using UnityEngine;
 
 namespace Unity.Pipeline.Editor.Previews
 {
@@ -22,7 +24,7 @@ namespace Unity.Pipeline.Editor.Previews
             var archivePath = PreviewSceneArtifactImporter.GetArchivePath(assetPath);
             if (string.IsNullOrEmpty(archivePath))
             {
-                PipelineLog.Error($"Scene Preview: the import of '{assetPath}' produced no archive.");
+                Debug.LogError($"Scene Preview: the import of '{assetPath}' produced no archive.");
                 return false;
             }
 
@@ -32,12 +34,12 @@ namespace Unity.Pipeline.Editor.Previews
                 if (!string.IsNullOrEmpty(directory))
                     Directory.CreateDirectory(directory);
                 FileUtil.ReplaceFile(archivePath, outputPath);
-                PipelineLog.Info($"Scene Preview: wrote '{outputPath}' ({new FileInfo(outputPath).Length} bytes) for '{assetPath}'.");
+                Debug.Log($"Scene Preview: wrote '{outputPath}' ({new FileInfo(outputPath).Length} bytes) for '{assetPath}'.");
                 return true;
             }
             catch (Exception e)
             {
-                PipelineLog.Error($"Scene Preview: could not write '{outputPath}': {e.Message}");
+                Debug.LogError($"Scene Preview: could not write '{outputPath}': {e.Message}");
                 return false;
             }
         }
@@ -52,7 +54,7 @@ namespace Unity.Pipeline.Editor.Previews
             var outputPath = GetArgument("-previewOut");
             if (string.IsNullOrEmpty(assetPath) || string.IsNullOrEmpty(outputPath))
             {
-                PipelineLog.Error("Scene Preview: pass -previewAsset <assetPath> -previewOut <file>.");
+                Debug.LogError("Scene Preview: pass -previewAsset <assetPath> -previewOut <file>.");
                 EditorApplication.Exit(1);
                 return;
             }
@@ -71,3 +73,4 @@ namespace Unity.Pipeline.Editor.Previews
         }
     }
 }
+#endif

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json;
 using Unity.Pipeline.Commands;
@@ -258,21 +259,9 @@ namespace Unity.Pipeline.Editor.Commands.Memory
             if (requested == null || requested.Count == 0)
                 return null;
 
-            var unknown = new List<string>();
-            foreach (var r in requested)
-            {
-                var known = false;
-                foreach (var v in validNames)
-                {
-                    if (string.Equals(v, r, StringComparison.OrdinalIgnoreCase))
-                    {
-                        known = true;
-                        break;
-                    }
-                }
-                if (!known)
-                    unknown.Add(r);
-            }
+            var unknown = requested
+                .Where(r => !validNames.Any(v => string.Equals(v, r, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
             if (unknown.Count == 0)
                 return null;
 
@@ -284,14 +273,10 @@ namespace Unity.Pipeline.Editor.Commands.Memory
         {
             if (string.IsNullOrWhiteSpace(flags))
                 return new List<string>();
-            var names = new List<string>();
-            foreach (var f in flags.Split(','))
-            {
-                var trimmed = f.Trim();
-                if (trimmed.Length > 0)
-                    names.Add(trimmed);
-            }
-            return names;
+            return flags.Split(',')
+                .Select(f => f.Trim())
+                .Where(f => f.Length > 0)
+                .ToList();
         }
 
         static CaptureFlags ResolveFlags(IReadOnlyList<string> requested)
@@ -342,7 +327,7 @@ namespace Unity.Pipeline.Editor.Commands.Memory
             }
             catch (Exception ex)
             {
-                PipelineLog.Warning($"[MemorySnapshot] Failed to write status file: {ex.Message}");
+                Debug.LogError($"[MemorySnapshot] Failed to write status file: {ex.Message}");
             }
         }
 
@@ -367,7 +352,7 @@ namespace Unity.Pipeline.Editor.Commands.Memory
                     }
                     catch (Exception ex)
                     {
-                        PipelineLog.Warning(
+                        Debug.LogWarning(
                             "[MemorySnapshot] Memory Profiler package is installed but its settings API could not be " +
                             $"resolved (version mismatch?); using defaults. {ex.Message}");
                     }

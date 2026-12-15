@@ -1,7 +1,8 @@
+#if UNITY_6000_0_OR_NEWER
 using System;
 using System.Collections.Generic;
 using System.IO;
-using Unity.Pipeline.Editor.ArtifactImporters;
+using System.Linq;
 using Unity.Pipeline.ScenePreview;
 using UnityEditor;
 using UnityEditor.AssetImporters;
@@ -14,8 +15,8 @@ namespace Unity.Pipeline.Editor.Previews
     /// <summary>
     /// Builds a Scene Preview content archive (.ca) for one asset of any type, to show in a preview
     /// player's scene: a single content file holding the
-    /// asset and what it references, plus a <see cref="ContentArchiveManifest"/>, for the preview build
-    /// profile's platform, whatever platform is active in the editor. Project Service runs it on demand by its type name,
+    /// asset and what it references, plus a <see cref="ContentArchiveManifest"/>, for the platform the
+    /// import runs under. Project Service runs it on demand by its type name,
     /// <c>T:{guid}+Unity.Pipeline.Editor.Previews.PreviewSceneArtifactImporter</c>, artifact name
     /// <c>ca</c>; <see cref="ContentArchiveLoader"/> loads the result in a player.
     /// </summary>
@@ -29,7 +30,7 @@ namespace Unity.Pipeline.Editor.Previews
     {
         internal const string Extension = "unitypipeline_previewscene";
 
-        internal const int Version = 5;
+        internal const int Version = 4;
 
         /// <summary>Name of the import result file holding the archive.</summary>
         public const string ArchiveArtifactName = "ca";
@@ -57,8 +58,8 @@ namespace Unity.Pipeline.Editor.Previews
                 return;
             }
 
-            // The archive is built from assets as imported for the editor's platform: reading it records that dependency.
-            _ = ctx.selectedBuildTarget;
+            // Reading the target also records it as a dependency, so platforms never share a result.
+            var buildTarget = ctx.selectedBuildTarget;
 
             var profilePath = ScenePreviewSettings.ResolveBuildProfilePath(out var isFallback);
             var profileGuid = string.IsNullOrEmpty(profilePath) ? default : AssetDatabase.GUIDFromAssetPath(profilePath);
@@ -72,19 +73,11 @@ namespace Unity.Pipeline.Editor.Previews
             if (isFallback)
                 ctx.LogImportWarning($"No preview build profile is set; using the active build profile '{profilePath}'.");
 
-            var scenes = PreviewSceneUsage.ReadProfile(ctx, profilePath, out var buildTarget);
-            if (scenes == null)
+            var globalUsage = PreviewSceneUsage.Compute(ctx, profilePath);
+            if (globalUsage == null)
                 return;
-            if (!BuildPipeline.IsBuildTargetSupported(BuildPipeline.GetBuildTargetGroup(buildTarget), buildTarget))
-            {
-                ArtifactImportUtility.Fail(ctx, $"Cannot build a preview for {buildTarget}, the platform of the preview build profile '{profilePath}': " +
-                    "its build support is not installed in this editor.");
-                return;
-            }
-
-            var globalUsage = PreviewSceneUsage.Compute(ctx, scenes);
             var archive = ScenePreviewEngine.WithShaderStrippingCallbacks(ctx,
-                () => BuildContentArchive(ctx, assetPath, assetGuid, buildTarget, globalUsage));
+                () => BuildContentArchive(ctx, assetPath, assetGuid, buildTarget, globalUsage.Value));
             if (archive == null)
                 return;
 
@@ -105,16 +98,12 @@ namespace Unity.Pipeline.Editor.Previews
 
             // Default resources ship with every player: map them rather than serialize them, and tell
             // the loader through the manifest that it must supply the global table.
-            var filteredDependencies = Array.FindAll(dependencies, o => !o.filePath.Contains("unity default resources"));
-            var defaultDependencies = Array.FindAll(dependencies, o => o.filePath.Contains("unity default resources"));
+            var filteredDependencies = dependencies.Where(o => !o.filePath.Contains("unity default resources")).ToArray();
+            var defaultDependencies = dependencies.Where(o => o.filePath.Contains("unity default resources")).ToArray();
 
             // A referenced asset changing does not reimport the asset referencing it, so depend on each one.
-            var seenGuids = new HashSet<GUID>();
-            foreach (var filtered in filteredDependencies)
+            foreach (var dependencyGuid in filteredDependencies.Select(o => o.guid).Distinct())
             {
-                var dependencyGuid = filtered.guid;
-                if (!seenGuids.Add(dependencyGuid))
-                    continue;
                 if (dependencyGuid.Empty() || dependencyGuid == assetGuid)
                     continue;
                 var dependencyPath = AssetDatabase.GUIDToAssetPath(dependencyGuid);
@@ -131,11 +120,11 @@ namespace Unity.Pipeline.Editor.Previews
             var allowedAssemblies = PreviewLinkXml.ReadAllowList();
             if (allowedAssemblies.Count > 0)
             {
-                objects = objects.FindAll(o =>
+                objects = objects.Where(o =>
                 {
                     var type = ContentBuildInterface.GetTypeForObject(o);
-                    return type != null && allowedAssemblies.Contains(PipelineUtils.GetAssemblyName(type.Assembly));
-                });
+                    return type != null && allowedAssemblies.Contains(type.Assembly.GetName().Name);
+                }).ToList();
             }
 
             // internalName and fileName must match, or the archived .resS alias differs from the one the content file references.
@@ -174,13 +163,13 @@ namespace Unity.Pipeline.Editor.Previews
                     bundleInfo = null
                 });
 
-                var resourceFiles = new List<ResourceFile>(writeResult.resourceFiles);
+                var resourceFiles = writeResult.resourceFiles.ToList();
                 resourceFiles.Add(ContentArchiveManifestWriter.Write(outputFolder, internalName, defaultDependencies.Length > 0));
 
-                var missing = resourceFiles.FindAll(r => !File.Exists(r.fileName));
+                var missing = resourceFiles.Where(r => !File.Exists(r.fileName)).ToList();
                 if (missing.Count > 0)
                 {
-                    ctx.LogImportError("Cannot archive; resource files not on disk: " + string.Join(", ", missing.ConvertAll(m => Path.GetFileName(m.fileName))));
+                    ctx.LogImportError("Cannot archive; resource files not on disk: " + string.Join(", ", missing.Select(m => Path.GetFileName(m.fileName))));
                     return null;
                 }
 
@@ -210,13 +199,13 @@ namespace Unity.Pipeline.Editor.Previews
             var guid = AssetDatabase.GUIDFromAssetPath(assetPath);
             if (guid.Empty())
             {
-                PipelineLog.Error($"Scene Preview: asset not found: '{assetPath}'.");
+                Debug.LogError($"Scene Preview: asset not found: '{assetPath}'.");
                 return false;
             }
 
             if (!ScenePreviewEngine.ProduceArtifact(new ArtifactKey(guid, typeof(PreviewSceneArtifactImporter))))
             {
-                PipelineLog.Error($"Scene Preview: could not build the content archive for '{assetPath}'.");
+                Debug.LogError($"Scene Preview: could not build the content archive for '{assetPath}'.");
                 return false;
             }
             return true;
@@ -232,7 +221,7 @@ namespace Unity.Pipeline.Editor.Previews
                 return null;
 
             var paths = ScenePreviewEngine.GetArtifactPaths(new ArtifactKey(guid, typeof(PreviewSceneArtifactImporter)));
-            return paths == null ? null : Array.Find(paths, p => p.EndsWith("." + ArchiveArtifactName, StringComparison.OrdinalIgnoreCase));
+            return paths?.FirstOrDefault(p => p.EndsWith("." + ArchiveArtifactName, StringComparison.OrdinalIgnoreCase));
         }
 
         // Content file names are aliases inside the archive, so keep them lower-case and path-safe.
@@ -240,13 +229,8 @@ namespace Unity.Pipeline.Editor.Previews
         {
             if (string.IsNullOrEmpty(name))
                 return "previewcontent";
-            var chars = name.ToLowerInvariant().ToCharArray();
-            for (var i = 0; i < chars.Length; i++)
-            {
-                if (!char.IsLetterOrDigit(chars[i]) && chars[i] != '_' && chars[i] != '-')
-                    chars[i] = '_';
-            }
-            return new string(chars);
+            return new string(name.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) || c == '_' || c == '-' ? c : '_').ToArray());
         }
     }
 }
+#endif

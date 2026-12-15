@@ -1,6 +1,7 @@
-#if UNITY_EDITOR || (UNITY_STANDALONE && (DEBUG || UNITY_INCLUDE_INSTRUMENTATION || ENABLE_PROFILER) && !ENABLE_IL2CPP)
+#if UNITY_EDITOR || (UNITY_STANDALONE && DEBUG)
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Unity.Pipeline.Telemetry;
 using UnityPipeline.Microsoft.CodeAnalysis;
 using UnityPipeline.Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -45,15 +46,7 @@ namespace Unity.Pipeline.Compilation
                 apis.Add(symbol.ContainingType.ToDisplayString(k_TypeFormat) + "." + symbol.Name);
             }
 
-            var result = new string[Math.Min(apis.Count, k_MaxApis)];
-            var i = 0;
-            foreach (var api in apis)
-            {
-                if (i == result.Length)
-                    break;
-                result[i++] = api;
-            }
-            return result;
+            return apis.Take(k_MaxApis).ToArray();
         }
     }
 }
