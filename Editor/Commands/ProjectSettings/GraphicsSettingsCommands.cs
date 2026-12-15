@@ -7,10 +7,6 @@ using UnityEngine.Rendering;
 
 namespace Unity.Pipeline.Editor.Commands.ProjectSettings
 {
-    /// <summary>
-    /// Get/set the project's default render pipeline (CLI-202). The settable field is a handle to a
-    /// <see cref="RenderPipelineAsset"/>; an empty reference selects the built-in pipeline (no SRP).
-    /// </summary>
     static class GraphicsSettingsCommands
     {
         const string Domain = "graphics";
@@ -19,7 +15,7 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
         [CliGroupCommand(Group, "Read GraphicsSettings (default render pipeline).", MainThreadRequired = true, Tags = new[] { "settings/graphics" }, Effect = CommandEffect.ReadOnly)]
         internal static ExitCode Get(CommandContext cmd) => ProjectSettingsCommand.Get(cmd, Domain, Read);
 
-        [CliGroupCommand(Group, "Set the default render pipeline asset. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z.", MainThreadRequired = true, Tags = new[] { "settings/graphics" }, Effect = CommandEffect.Destructive)]
+        [CliGroupCommand(Group, "Set the default render pipeline asset. Requires confirm=true; use dry-run to preview. Not undoable via Ctrl+Z. Not saved to disk until the project is saved.", MainThreadRequired = true, Tags = new[] { "settings/graphics" }, Effect = CommandEffect.Destructive)]
         internal static ExitCode Set(CommandContext cmd,
             [CliArg("settings", "Fields to change; omitted fields are left unchanged.")] GraphicsSettingsInput settings = null,
             [CliArg("confirm", "Apply the change. Without it the call is refused.")] bool confirm = false,
@@ -54,7 +50,6 @@ namespace Unity.Pipeline.Editor.Commands.ProjectSettings
             void Apply()
             {
                 GraphicsSettings.defaultRenderPipeline = asset;
-                AssetDatabase.SaveAssets();
             }
 
             return ProjectSettingsCommand.Apply(cmd, Domain, confirm, dryRun, settings, () => planText, Apply, Read);

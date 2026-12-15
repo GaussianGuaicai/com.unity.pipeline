@@ -1,5 +1,5 @@
+using System;
 using System.Collections.Generic;
-using System.Linq;
 using Newtonsoft.Json.Linq;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Models;
@@ -27,7 +27,10 @@ namespace Unity.Pipeline.Editor.Testing
             if (failedNames.Count == 0)
                 return $"{failed} of {total} tests failed (no test names reported, likely a fixture setup failure)";
 
-            var listed = string.Join(", ", failedNames.Take(MaxListedFailures));
+            var firstNames = new string[Math.Min(failedNames.Count, MaxListedFailures)];
+            for (var i = 0; i < firstNames.Length; i++)
+                firstNames[i] = failedNames[i];
+            var listed = string.Join(", ", firstNames);
             var more = failedNames.Count > MaxListedFailures ? $", and {failedNames.Count - MaxListedFailures} more" : "";
             return $"{failed} of {total} tests failed: {listed}{more}";
         }
@@ -62,7 +65,12 @@ namespace Unity.Pipeline.Editor.Testing
             var summary = run.Summary ?? new TestSummary();
             if (summary.Failed > 0)
             {
-                var failedNames = run.Results.Where(r => r.Status == "Failed").Select(r => r.FullName).ToList();
+                var failedNames = new List<string>();
+                foreach (var result in run.Results)
+                {
+                    if (result.Status == "Failed")
+                        failedNames.Add(result.FullName);
+                }
                 MarkTestsFailed(run, DescribeFailures(failedNames, summary.Failed, summary.Total));
             }
             else if (summary.Total == 0 && zeroTestsFail)
@@ -89,10 +97,12 @@ namespace Unity.Pipeline.Editor.Testing
                     var total = (int?)status["summary"]?["total"] ?? 0;
                     if (failed > 0)
                     {
-                        var failedNames = (status["results"] as JArray ?? new JArray())
-                            .Where(r => (string)r["status"] == "Failed")
-                            .Select(r => (string)r["fullName"])
-                            .ToList();
+                        var failedNames = new List<string>();
+                        foreach (var result in status["results"] as JArray ?? new JArray())
+                        {
+                            if ((string)result["status"] == "Failed")
+                                failedNames.Add((string)result["fullName"]);
+                        }
                         error = DescribeFailures(failedNames, failed, total);
                         return ExitCode.Failed;
                     }

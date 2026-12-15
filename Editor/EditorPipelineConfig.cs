@@ -7,21 +7,8 @@ using UnityEngine;
 namespace Unity.Pipeline.Editor
 {
     /// <summary>
-    /// Configuration and control surface for the live editor pipeline server. This is settings,
-    /// NOT the server's owner — <see cref="PipelineServerStartup"/> owns the server instance (a
-    /// static owner survives domain reloads cleanly, whereas a ScriptableObject's lifetime does not
-    /// track the server across editor events). The owner reads this config when starting; the
-    /// settings page drives Start/Stop through the owner and shows live status.
-    ///
-    /// Authored settings live in a JSON file under UserSettings/ (see <see cref="Save"/> /
-    /// <see cref="Load"/>) — never as an asset under Assets/, which would ship the package's own
-    /// configuration inside the user's build, and not under ProjectSettings/ either: they are
-    /// per-user, and the Run In Background override record below changes with Play sessions and
-    /// editor.playmode set_run_in_background, which kept the file in version control's way
-    /// (AUTHAPI-119). Edited from Project Settings > Pipeline > Editor
-    /// (<see cref="EditorPipelineSettingsProvider"/>).
-    ///
-    /// The file is optional: without it the owner uses the defaults below.
+    /// Settings only; <see cref="PipelineServerStartup"/> owns the server. Stored as JSON under UserSettings/,
+    /// so it never ships in a build or churns version control.
     /// </summary>
     class EditorPipelineConfig : ScriptableObject
     {
@@ -36,15 +23,12 @@ namespace Unity.Pipeline.Editor
         internal const bool DefaultWatchdogEnabled = true;
         internal const int DefaultWatchdogIntervalSeconds = 5;
         internal const bool DefaultLogRequestsResponses = false;
-        internal const bool DefaultEvalTelemetryEnabled = true;
-        internal const bool DefaultStoreEvalSource = false;
         internal const bool DefaultAllowBrowserClients = false;
         internal const bool DefaultMethodReloadRepushOnConnect = true;
         internal const bool DefaultRunInBackgroundInPlayMode = false;
 
-        // The HTTP-only settings (m_HttpEnabled, m_Port, m_AllowBrowserClients, the watchdog and
-        // request logging) are drawn by EditorPipelineConfigEditor's "HTTP Service" foldout, not the
-        // generic field loop.
+        // The HTTP-only settings (m_HttpEnabled, m_Port, m_AllowBrowserClients and the watchdog) are
+        // drawn by EditorPipelineConfigEditor's "HTTP Service" foldout, not the generic field loop.
         [Tooltip("Serve the HTTP API. When off, clients reach the editor through the Pipeline " +
                  "protocol transport only. Applies on next start.")]
         [SerializeField] private bool m_HttpEnabled = DefaultHttpEnabled;
@@ -55,25 +39,17 @@ namespace Unity.Pipeline.Editor
         [Tooltip("Start the server automatically when the editor loads. Applies on next editor load.")]
         [SerializeField] private bool m_AutoStart = DefaultAutoStart;
 
-        [Tooltip("Self-heal: if the HTTP listener dies without a Stop(), re-open it on a timer. " +
-                 "Keeps auto-tick on so the editor keeps ticking while unfocused (required for the watchdog).")]
+        [Tooltip("Self-heal: if the HTTP listener dies without a Stop(), re-open it on a timer.")]
         [SerializeField] private bool m_WatchdogEnabled = DefaultWatchdogEnabled;
 
         [Tooltip("How often the watchdog checks the listener, between 1 and 60 seconds.")]
         [SerializeField] private int m_WatchdogIntervalSeconds = DefaultWatchdogIntervalSeconds;
 
-        [Tooltip("Log every command request/response (raw JSON) handled by the editor server to " +
-                 "<project>/Logs/pipeline.log. Editor only; applies live.")]
+        // Drawn explicitly by EditorPipelineConfigEditor.DrawConfigFields as "Log commands".
+        [Tooltip("Log every command the Editor runs, from any client, with its arguments, result and " +
+                 "errors, to <project>/Logs/pipeline.log. Applies live; also set by '" +
+                 CommandNames.DiagnosticsCommandLog + "'.")]
         [SerializeField] private bool m_LogRequestsResponses = DefaultLogRequestsResponses;
-
-        [Tooltip("Record local eval-usage telemetry (fingerprints + shape, no raw source) to " +
-                 "<project>/Library/Pipeline/eval-usage.jsonl. Read it back with the '" + CommandNames.DiagnosticsReportEvals + "' " +
-                 "command. Local-only; no data leaves the machine. Applies live.")]
-        [SerializeField] private bool m_EvalTelemetryEnabled = DefaultEvalTelemetryEnabled;
-
-        [Tooltip("Also store the raw eval source in each eval-usage telemetry record. Off by default " +
-                 "(privacy-first) — enable only for local debugging. Applies live.")]
-        [SerializeField] private bool m_StoreEvalSource = DefaultStoreEvalSource;
 
         [Tooltip("Accept requests from a client running in a sandboxed browser frame (Origin: null), " +
                  "such as a plugin hosted inside a web application. An ordinary web page is refused " +
@@ -90,11 +66,8 @@ namespace Unity.Pipeline.Editor
         // in PlayMode" — [InspectorName] only retitles enum values, not fields.
         [SerializeField] private bool m_RunInBackgroundInPlayMode = DefaultRunInBackgroundInPlayMode;
 
-        // Run In Background override record (CLI-1432): hidden bookkeeping, never user-editable
-        // directly. Toggling m_RunInBackgroundInPlayMode above, or calling
-        // editor.playmode set_run_in_background, changes what these SHOULD be; only
-        // PipelineServerStartup.ReconcileRunInBackground actually writes them, so the record and the
-        // live Application.runInBackground value never drift apart.
+        // Written only by PipelineServerStartup.ReconcileRunInBackground, so the record never drifts
+        // from Application.runInBackground.
         [HideInInspector, SerializeField] private bool m_RunInBackgroundOverridden;
         [HideInInspector, SerializeField] private bool m_RunInBackgroundOriginal;
         [HideInInspector, SerializeField] private bool m_RunInBackgroundCommandOverride;
@@ -109,10 +82,8 @@ namespace Unity.Pipeline.Editor
         public bool WatchdogEnabled => m_WatchdogEnabled;
         /// <summary>How often the watchdog checks the listener, in seconds.</summary>
         public int WatchdogIntervalSeconds => m_WatchdogIntervalSeconds;
-        /// <summary>Log every command request/response to Logs/pipeline.log.</summary>
+        /// <summary>Log every command the Editor runs to Logs/pipeline.log.</summary>
         public bool LogRequestsResponses => m_LogRequestsResponses;
-        public bool EvalTelemetryEnabled => m_EvalTelemetryEnabled;
-        public bool StoreEvalSource => m_StoreEvalSource;
         public bool AllowBrowserClients => m_AllowBrowserClients;
 
         /// <summary>Player-target watches: re-push the watched method-reload state to any player that
@@ -120,18 +91,10 @@ namespace Unity.Pipeline.Editor
         internal bool MethodReloadRepushOnConnect => m_MethodReloadRepushOnConnect;
 
         /// <summary>
-        /// Force the project's Run In Background Player Setting on while the Editor is in Play mode,
-        /// restoring it in Edit mode (CLI-1432). Off by default. A build always uses the project's
-        /// own value regardless of this setting or of any active <c>editor.playmode set_run_in_background</c>
-        /// override — see <see cref="BuildProcessors.PipelineRuntimeBuildProcessor"/>.
+        /// Forces Run In Background on in Play mode; builds keep the project's own value.
         /// </summary>
         public bool RunInBackgroundInPlayMode => m_RunInBackgroundInPlayMode;
 
-        /// <summary>
-        /// Whether Application.runInBackground is currently overridden by this package (CLI-1432) and
-        /// not yet restored — from a Play session driven by <see cref="RunInBackgroundInPlayMode"/>,
-        /// from <see cref="RunInBackgroundCommandOverride"/>, or both.
-        /// </summary>
         internal bool RunInBackgroundOverridden => m_RunInBackgroundOverridden;
 
         /// <summary>
@@ -141,16 +104,12 @@ namespace Unity.Pipeline.Editor
         internal bool RunInBackgroundOriginal => m_RunInBackgroundOriginal;
 
         /// <summary>
-        /// Whether <c>editor.playmode set_run_in_background(enabled: true)</c> is in effect. Lasts until the
-        /// command is called again with <c>enabled: false</c>, or until the Editor quits: quitting puts
-        /// the project's own value back (AUTHAPI-119), and the next load reads that as the override ending.
+        /// Lasts until the command is called with <c>enabled: false</c> or the Editor quits.
         /// </summary>
         internal bool RunInBackgroundCommandOverride => m_RunInBackgroundCommandOverride;
 
         /// <summary>
-        /// Record that the Run In Background override is now active or inactive, and what the
-        /// project's own value was when it began. In-memory only — the caller owns persistence.
-        /// Called only by <c>PipelineServerStartup.ReconcileRunInBackground</c>.
+        /// In-memory only; the caller owns persistence.
         /// </summary>
         internal void SetRunInBackgroundOverrideRecord(bool overridden, bool original)
         {
@@ -163,6 +122,9 @@ namespace Unity.Pipeline.Editor
         /// In-memory only — the caller owns persistence.
         /// </summary>
         internal void SetRunInBackgroundCommandOverride(bool value) => m_RunInBackgroundCommandOverride = value;
+
+        /// <summary>Set whether commands are logged. In-memory only — the caller owns persistence.</summary>
+        internal void SetLogRequestsResponses(bool value) => m_LogRequestsResponses = value;
 
         /// <summary>Whether the live server (owned by PipelineServerStartup) is actually running.</summary>
         public bool IsServerRunning => PipelineServerStartup.Server != null && PipelineServerStartup.Server.IsRunning;
@@ -182,7 +144,7 @@ namespace Unity.Pipeline.Editor
         /// <summary>Project-relative path of the authored settings file (never under Assets/).</summary>
         private const string SettingsFilePath = "UserSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json";
 
-        /// <summary>Where the settings file lived before AUTHAPI-119. Moved to <see cref="SettingsFilePath"/> when found.</summary>
+        /// <summary>Moved to <see cref="SettingsFilePath"/> when found.</summary>
         private const string LegacySettingsFilePath = "ProjectSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json";
 
         /// <summary>
@@ -214,7 +176,7 @@ namespace Unity.Pipeline.Editor
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"Pipeline: could not read editor settings at '{path}' ({ex.Message}); using defaults. Delete the file to reset.");
+                PipelineLog.Warning($"could not read editor settings at '{path}' ({ex.Message}); using defaults. Delete the file to reset.");
                 DestroyImmediate(config);
                 return null;
             }
@@ -291,7 +253,7 @@ namespace Unity.Pipeline.Editor
                 {
                     var rescued = $"{backupPath}-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
                     File.Move(backupPath, rescued);
-                    Debug.LogWarning(
+                    PipelineLog.Warning(
                         $"Editor Pipeline: an interrupted test run had left settings at " +
                         $"'{backupPath}'. Preserved as '{rescued}' rather than overwritten.");
                 }
@@ -339,7 +301,7 @@ namespace Unity.Pipeline.Editor
                 {
                     var rescued = $"{LegacyTestBackupPath}-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
                     File.Move(LegacyTestBackupPath, rescued);
-                    Debug.LogWarning(
+                    PipelineLog.Warning(
                         $"Editor Pipeline: an interrupted test run had left legacy settings at " +
                         $"'{LegacyTestBackupPath}'. Preserved as '{rescued}' rather than overwritten.");
                 }

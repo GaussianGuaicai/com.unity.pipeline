@@ -201,6 +201,58 @@ namespace Unity.Pipeline.Editor.Authoring
             return result;
         }
 
+        /// <summary>Assigns an object to an object-reference property, or the one sub-asset of it that fits; throws <see cref="System.ArgumentException"/> and keeps the value otherwise.</summary>
+        /// <param name="property">An object-reference property.</param>
+        /// <param name="obj">The resolved object, or null to clear.</param>
+        internal static void AssignReference(SerializedProperty property, Object obj)
+        {
+            var previous = property.objectReferenceValue;
+            property.objectReferenceValue = obj;
+            // Unity's setter stores null for a type the field can't hold.
+            if (obj == null || property.objectReferenceValue != null)
+                return;
+
+            var fits = new System.Collections.Generic.List<Object>();
+            var assetPath = AssetDatabase.GetAssetPath(obj);
+            if (AssetDatabase.IsMainAsset(obj))
+            {
+                foreach (var candidate in AssetDatabase.LoadAllAssetRepresentationsAtPath(assetPath))
+                {
+                    property.objectReferenceValue = candidate;
+                    if (property.objectReferenceValue != null)
+                        fits.Add(candidate);
+                }
+            }
+
+            if (fits.Count == 1)
+            {
+                property.objectReferenceValue = fits[0];
+                return;
+            }
+
+            property.objectReferenceValue = previous;
+
+            // property.type is "PPtr<Sprite>" for a built-in type, "PPtr<$MyScript>" for a script.
+            var expected = property.type.StartsWith("PPtr<", System.StringComparison.Ordinal)
+                ? property.type.Substring(5, property.type.Length - 6).TrimStart('$')
+                : property.type;
+            var given = string.IsNullOrEmpty(assetPath) ? obj.name : assetPath;
+            var message = $"Field '{property.propertyPath}' holds a {expected}, but '{given}' is a {obj.GetType().Name}.";
+            if (fits.Count > 1)
+            {
+                var handles = new System.Collections.Generic.List<string>();
+                foreach (var fit in fits)
+                {
+                    AssetDatabase.TryGetGUIDAndLocalFileIdentifier(fit, out var guid, out long fileId);
+                    handles.Add($"'{fit.name}' {{\"guid\":\"{guid}\",\"fileId\":{fileId}}}");
+                }
+
+                message += $" It holds several {expected}s; pass one by guid and fileId: {string.Join(", ", handles)}.";
+            }
+
+            throw new System.ArgumentException(message);
+        }
+
         /// <summary>True when a path is explicitly rooted at "Assets/" or "Packages/" (or is exactly one of those).</summary>
         private static bool IsExplicitlyRooted(string path) =>
             path == "Assets" || path == "Packages"
@@ -245,8 +297,8 @@ namespace Unity.Pipeline.Editor.Authoring
         }
 
         /// <summary>
-        /// Find a GameObject inside a prefab or model asset. The path is relative to the asset's root;
-        /// it may also start with the root's own name, and naming only the root returns the root.
+        /// Find a GameObject inside a prefab or model asset by a path relative to its root, which may start with
+        /// the root's name. A path starting with '/' and the root's name is read from the root first.
         /// </summary>
         private static bool TryFindChild(Object asset, string assetPath, string childPath, out Object obj, out string error)
         {
@@ -261,7 +313,11 @@ namespace Unity.Pipeline.Editor.Authoring
 
             var trimmed = childPath.Trim('/');
             Transform found = null;
-            if (trimmed.Length == 0 || trimmed == root.name)
+            // A leading "/" names the root first, so a child named like the root can't shadow it.
+            if (childPath.StartsWith("/", System.StringComparison.Ordinal) &&
+                trimmed.StartsWith(root.name + "/", System.StringComparison.Ordinal))
+                found = root.transform.Find(trimmed.Substring(root.name.Length + 1)) ?? root.transform.Find(trimmed);
+            else if (trimmed.Length == 0 || trimmed == root.name)
                 found = root.transform;
             else
                 found = root.transform.Find(trimmed)

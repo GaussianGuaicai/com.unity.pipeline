@@ -2,7 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using Unity.Pipeline.Threading;
@@ -68,7 +67,7 @@ namespace Unity.Pipeline.MethodReload
             {
                 if (s_FirstReloadNotesFlushed)
                 {
-                    Debug.Log($"MethodReload: {note}.");
+                    PipelineLog.Info($"MethodReload: {note}.");
                     return;
                 }
                 s_FirstReloadNotes.Add(note);
@@ -87,7 +86,7 @@ namespace Unity.Pipeline.MethodReload
                 s_FirstReloadNotes.Clear();
             }
             if (line != null)
-                Debug.Log(line);
+                PipelineLog.Info(line);
         }
 
         // Thread-safe collections for runtime method reload switching
@@ -116,20 +115,11 @@ namespace Unity.Pipeline.MethodReload
             }
             catch (Exception ex)
             {
-                Debug.LogError($"MethodReload: OverridesChanged handler threw: {ex}");
+                PipelineLog.Error($"A method reload OverridesChanged handler threw: {ex}");
             }
         }
 
-        /// <summary>
-        /// Register a method as reloadable. Called during discovery phase.
-        /// </summary>
-        /// <param name="method">The method marked with <see cref="MethodReloadAttribute"/>.</param>
-        /// <param name="attribute">The attribute instance (supplies the main-thread requirement).</param>
-        /// <remarks>
-        /// Idempotent per method: discovery can now run more than once in a session (eagerly on
-        /// Play Mode entry, on demand from the reload path), and appending the same MethodInfo
-        /// twice would leave a duplicate in the id's list for every scan after the first.
-        /// </remarks>
+        /// <summary>Registers a reloadable method; idempotent, since discovery can run more than once.</summary>
         internal static void RegisterReloadableMethod(MethodInfo method, MethodReloadAttribute attribute)
         {
             var methodId = GetMethodId(method);
@@ -176,30 +166,26 @@ namespace Unity.Pipeline.MethodReload
             skipReason = null;
             var targetMethodId = attribute.TargetMethodId;
 
-            // Validate that target method exists and is reloadable
             if (!m_ReloadableMethods.ContainsKey(targetMethodId))
             {
-                Debug.LogWarning($"MethodReload: Target method '{targetMethodId}' not found or not marked [MethodReload]");
                 skipReason = $"target '{targetMethodId}' is not registered as a reloadable [MethodReload] method. " +
                     "Ensure the component is in the scene and in play mode (RuntimePipelineDriver auto-discovers it).";
                 return false;
             }
 
             var originalMethods = m_ReloadableMethods[targetMethodId];
-            if (!originalMethods.Any())
+            if (originalMethods.Count == 0)
             {
-                Debug.LogWarning($"MethodReload: No original methods registered for '{targetMethodId}'");
                 skipReason = $"no original methods registered for '{targetMethodId}'.";
                 return false;
             }
 
             // Validate signature compatibility (basic check - instance parameter + matching return type)
-            var originalMethod = originalMethods.First();
+            var originalMethod = originalMethods[0];
             if (!ValidateSignatureCompatibility(originalMethod, overrideMethod))
             {
-                Debug.LogError($"MethodReload: Signature mismatch for '{targetMethodId}'. Override method must have instance parameter as first argument.");
                 skipReason = $"signature mismatch for '{targetMethodId}'. The override must be " +
-                    $"'public static {originalMethod.ReturnType.Name} {overrideMethod.Name}" +
+                    $"'static {originalMethod.ReturnType.Name} {overrideMethod.Name}" +
                     $"({originalMethod.DeclaringType?.Name} instance, ...)'.";
                 return false;
             }
@@ -236,10 +222,9 @@ namespace Unity.Pipeline.MethodReload
             m_MethodOverrides[targetMethodId] = new MethodOverride
             {
                 InterpreterInvoke = interpreterInvoke,
-                RequireMainThread = GetMainThreadRequirement(originalMethods.First()),
+                RequireMainThread = GetMainThreadRequirement(originalMethods[0]),
             };
 
-            Debug.Log($"MethodReload: Registered interpreter override for '{targetMethodId}'");
             RaiseOverridesChanged();
             return true;
         }
@@ -254,7 +239,6 @@ namespace Unity.Pipeline.MethodReload
         {
             if (!m_MethodOverrides.TryRemove(targetMethodId, out _))
                 return false;
-            Debug.Log($"MethodReload: Removed override for '{targetMethodId}' — original compiled body is active again");
             RaiseOverridesChanged();
             return true;
         }
@@ -284,15 +268,17 @@ namespace Unity.Pipeline.MethodReload
 
         private static void InvokeReloadCallbacksOnType(Type type)
         {
-            var callbacks = type
-                .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                .Where(m => m.GetParameters().Length == 0 && m.GetCustomAttribute<OnMethodReloadedAttribute>() != null)
-                .ToList();
+            var callbacks = new List<MethodInfo>();
+            foreach (var m in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                if (m.GetParameters().Length == 0 && m.GetCustomAttribute<OnMethodReloadedAttribute>() != null)
+                    callbacks.Add(m);
+            }
             if (callbacks.Count == 0) return;
 
             if (!typeof(UnityEngine.Object).IsAssignableFrom(type))
             {
-                Debug.LogWarning($"MethodReload: [OnMethodReloaded] on '{type.Name}' ignored — only " +
+                PipelineLog.Warning($"MethodReload: [OnMethodReloaded] on '{type.Name}' ignored — only " +
                     "UnityEngine.Object-derived types are supported (instances are found via FindObjectsByType).");
                 return;
             }
@@ -312,7 +298,7 @@ namespace Unity.Pipeline.MethodReload
                     }
                     catch (Exception ex)
                     {
-                        Debug.LogError($"MethodReload: [OnMethodReloaded] {type.Name}.{cb.Name} threw: {ex.Message}");
+                        PipelineLog.Error($"[OnMethodReloaded] {type.Name}.{cb.Name} threw: {ex}");
                     }
                 }
             }
@@ -450,7 +436,7 @@ namespace Unity.Pipeline.MethodReload
                 // The inner exception alone has no script location; log the interpreter's
                 // message (which carries "at line N (file)") first so the failure is traceable.
                 if (!(ex.InnerException is ExitGUIException))
-                    Debug.LogError($"MethodReload: override '{methodId}' threw {ex.Message}");
+                    PipelineLog.Error($"MethodReload: override '{methodId}' threw {ex.Message}");
                 ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                 throw; // unreachable
             }
@@ -458,9 +444,7 @@ namespace Unity.Pipeline.MethodReload
             {
                 // Invocation infrastructure failed (interpreter-detected error, reflection arg
                 // marshaling): log and fall back to the original body.
-                Debug.LogError($"MethodReload: Error invoking override for '{methodId}': " +
-                    $"{ex.GetType().Name}: {ex.Message}");
-                Debug.LogError($"MethodReload: Stack trace: {ex.StackTrace}");
+                PipelineLog.Error($"Method reload could not invoke the override for '{methodId}', so the original body ran: {ex}");
                 result = null;
                 return false; // Fall back to original method
             }
@@ -509,13 +493,10 @@ namespace Unity.Pipeline.MethodReload
         {
             if (type == null)
             {
-                Debug.LogWarning("MethodReload: Cannot register null type");
                 return;
             }
 
-            int registeredCount = 0;
 
-            // Get all instance methods (public and non-public)
             var instanceMethods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             foreach (var method in instanceMethods)
             {
@@ -523,11 +504,9 @@ namespace Unity.Pipeline.MethodReload
                 if (methodReloadAttr != null)
                 {
                     RegisterReloadableMethod(method, methodReloadAttr);
-                    registeredCount++;
                 }
             }
 
-            // Get all static methods (public and non-public)
             var staticMethods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
             foreach (var method in staticMethods)
             {
@@ -535,17 +514,7 @@ namespace Unity.Pipeline.MethodReload
                 if (methodReloadAttr != null)
                 {
                     RegisterReloadableMethod(method, methodReloadAttr);
-                    registeredCount++;
                 }
-            }
-
-            if (registeredCount > 0)
-            {
-                Debug.Log($"MethodReload: Registered {registeredCount} reloadable methods from type {type.Name}");
-            }
-            else
-            {
-                Debug.Log($"MethodReload: No methods with [MethodReload] attribute found in type {type.Name}");
             }
         }
 
@@ -582,7 +551,7 @@ namespace Unity.Pipeline.MethodReload
         {
             var overrideCount = m_MethodOverrides.Count;
             var typeCount = m_LoadedMethodReloadTypes.Count;
-            var reloadableCount = m_ReloadableMethods.Sum(kvp => kvp.Value.Count);
+            var reloadableCount = CountReloadableMethods();
 
             m_MethodOverrides.Clear();
             m_LoadedMethodReloadTypes.Clear();
@@ -600,12 +569,20 @@ namespace Unity.Pipeline.MethodReload
         {
             return new MethodReloadStats
             {
-                ReloadableMethodCount = m_ReloadableMethods.Sum(kvp => kvp.Value.Count),
+                ReloadableMethodCount = CountReloadableMethods(),
                 ActiveOverrideCount = m_MethodOverrides.Count,
                 LoadedTypeCount = m_LoadedMethodReloadTypes.Count,
-                ReloadableMethodIds = m_ReloadableMethods.Keys.ToList(),
-                ActiveOverrideIds = m_MethodOverrides.Keys.ToList()
+                ReloadableMethodIds = new List<string>(m_ReloadableMethods.Keys),
+                ActiveOverrideIds = new List<string>(m_MethodOverrides.Keys)
             };
+        }
+
+        private static int CountReloadableMethods()
+        {
+            var count = 0;
+            foreach (var kvp in m_ReloadableMethods)
+                count += kvp.Value.Count;
+            return count;
         }
 
         /// <summary>
@@ -652,7 +629,6 @@ namespace Unity.Pipeline.MethodReload
                 }
             }
 
-            // Return types must match
             return originalMethod.ReturnType == overrideMethod.ReturnType;
         }
 

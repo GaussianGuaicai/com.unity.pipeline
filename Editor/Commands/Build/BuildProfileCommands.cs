@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Reflection;
 using Unity.Pipeline.Commands;
 using Unity.Pipeline.Editor.Authoring;
@@ -11,16 +10,6 @@ using Unity.Scripting.LifecycleManagement;
 
 namespace Unity.Pipeline.Editor.Commands.Build
 {
-    /// <summary>
-    /// Build Profile authoring for agents (AUTHAPI-82): discover the platforms a profile can target, create
-    /// a profile for one, and edit an existing profile's platform-neutral settings. Listing profiles and
-    /// activating one for a build stay with <c>list_build_profiles</c> and <c>build --profile-name</c>, and
-    /// switching the build target stays with <c>switch_build_target</c>.
-    /// <para>
-    /// Everything here goes through the reflection shims <see cref="BuildProfiles"/> and
-    /// <see cref="BuildProfilePlatforms"/>, since most of the Build Profile API is internal.
-    /// </para>
-    /// </summary>
 #if UNITY_6000_5_OR_NEWER
     [NoAutoStaticsCleanup]
 #endif
@@ -237,19 +226,19 @@ namespace Unity.Pipeline.Editor.Commands.Build
                 var current = (EditorBuildSettingsScene[])scenesProperty.GetValue(profile) ?? Array.Empty<EditorBuildSettingsScene>();
                 if (!SameScenes(current, requestedScenes))
                 {
-                    result.Applied["scenes"] = requestedScenes.Select(s => s.path).ToArray();
+                    result.Applied["scenes"] = ScenePaths(requestedScenes);
                     writes.Add(() => scenesProperty.SetValue(profile, requestedScenes));
                 }
                 else
                 {
-                    result.Skipped["scenes"] = current.Select(s => s.path).ToArray();
+                    result.Skipped["scenes"] = ScenePaths(current);
                 }
             }
 
             if (requestedDefines != null)
             {
                 var current = (string[])definesProperty.GetValue(profile) ?? Array.Empty<string>();
-                if (!current.SequenceEqual(requestedDefines, StringComparer.Ordinal))
+                if (!SameDefines(current, requestedDefines))
                 {
                     result.Applied["scripting-defines"] = requestedDefines;
                     writes.Add(() => definesProperty.SetValue(profile, requestedDefines));
@@ -326,16 +315,15 @@ namespace Unity.Pipeline.Editor.Commands.Build
             }
 
             var matches = BuildProfiles.List()
-                .Where(p => string.Equals(p.Name, profileName, StringComparison.OrdinalIgnoreCase))
-                .Select(p => AssetDatabase.GUIDToAssetPath(p.Guid))
-                .ToList();
+                .FindAll(p => string.Equals(p.Name, profileName, StringComparison.OrdinalIgnoreCase))
+                .ConvertAll(p => AssetDatabase.GUIDToAssetPath(p.Guid));
 
             if (matches.Count == 0)
                 throw new ArgumentException($"No Build Profile named '{profileName}'. Call {CommandNames.BuildListProfiles} to see the existing profiles.");
 
             if (matches.Count > 1)
                 throw new ArgumentException(
-                    $"Several Build Profiles are named '{profileName}': {string.Join(", ", matches.Select(p => $"'{p}'"))}. " +
+                    $"Several Build Profiles are named '{profileName}': {string.Join(", ", matches.ConvertAll(p => $"'{p}'"))}. " +
                     "Pass 'folder' to choose one.");
 
             if (!ProjectPaths.IsUnderAuthoringRoot(matches[0]))
@@ -401,7 +389,7 @@ namespace Unity.Pipeline.Editor.Commands.Build
             }
 
             if (rejected.Count > 0)
-                throw new ArgumentException($"Invalid scenes: {string.Join(" ", rejected.Select(r => r.TrimEnd('.') + "."))}");
+                throw new ArgumentException($"Invalid scenes: {string.Join(" ", rejected.ConvertAll(r => r.TrimEnd('.') + "."))}");
 
             return entries.ToArray();
         }
@@ -416,15 +404,30 @@ namespace Unity.Pipeline.Editor.Commands.Build
         /// </summary>
         static string[] ValidateScriptingDefines(string[] defines)
         {
-            var trimmed = defines.Select(d => d?.Trim() ?? string.Empty).ToArray();
-            var invalid = trimmed.Where(d => !s_DefineSymbol.IsMatch(d)).ToList();
+            var trimmed = Array.ConvertAll(defines, d => d?.Trim() ?? string.Empty);
+            var invalid = Array.FindAll(trimmed, d => !s_DefineSymbol.IsMatch(d));
 
-            if (invalid.Count > 0)
+            if (invalid.Length > 0)
                 throw new ArgumentException(
-                    $"Invalid scripting define(s): {string.Join(", ", invalid.Select(d => $"'{d}'"))}. A define must start with a letter " +
+                    $"Invalid scripting define(s): {string.Join(", ", Array.ConvertAll(invalid, d => $"'{d}'"))}. A define must start with a letter " +
                     "or underscore and contain only letters, digits and underscores.");
 
             return trimmed;
+        }
+
+        static string[] ScenePaths(EditorBuildSettingsScene[] scenes) => Array.ConvertAll(scenes, s => s.path);
+
+        static bool SameDefines(string[] current, string[] requested)
+        {
+            if (current.Length != requested.Length)
+                return false;
+
+            for (var i = 0; i < current.Length; i++)
+            {
+                if (!string.Equals(current[i], requested[i], StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -489,7 +492,7 @@ namespace Unity.Pipeline.Editor.Commands.Build
             // differing only in case ("Assets/Foo" vs "Assets/foo") are one file on Windows and two on a
             // case-sensitive filesystem, and a case-insensitive path comparison would wave the second through.
             var targetGuid = AssetDatabase.AssetPathToGUID(assetPath, AssetPathToGUIDOptions.OnlyExistingAssets);
-            var clash = BuildProfiles.List().FirstOrDefault(p =>
+            var clash = BuildProfiles.List().Find(p =>
                 string.Equals(p.Name, profileName, StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(p.Guid, targetGuid, StringComparison.Ordinal));
 
@@ -661,11 +664,17 @@ namespace Unity.Pipeline.Editor.Commands.Build
                     $"Profile name '{name}' cannot be used as a file name: it contains a folder separator ('/' or '\\'), which " +
                     "would put the profile in a subfolder. Use 'folder' to choose where it goes.");
 
-            var invalid = trimmed.Where(c => System.IO.Path.GetInvalidFileNameChars().Contains(c)).Distinct().ToList();
+            var invalidFileNameChars = System.IO.Path.GetInvalidFileNameChars();
+            var invalid = new List<char>();
+            foreach (var c in trimmed)
+            {
+                if (Array.IndexOf(invalidFileNameChars, c) >= 0 && !invalid.Contains(c))
+                    invalid.Add(c);
+            }
             if (invalid.Count > 0)
                 throw new ArgumentException(
                     $"Profile name '{name}' cannot be used as a file name on this system: it contains " +
-                    string.Join(" ", invalid.Select(c => char.IsControl(c) ? $"U+{(int)c:X4}" : $"'{c}'")) + ".");
+                    string.Join(" ", invalid.ConvertAll(c => char.IsControl(c) ? $"U+{(int)c:X4}" : $"'{c}'")) + ".");
 
             // A valid file name the AssetDatabase would never import: it ignores dotfiles, so the profile
             // could be written and then never found.
@@ -699,8 +708,8 @@ namespace Unity.Pipeline.Editor.Commands.Build
             // Unity skips folders starting with '.' or ending with '~', so nothing inside one is imported.
             // Checked on the resolved, project-relative folder only: an absolute path's segments above the
             // project (a project under ~/.projects/, say) are not imported folders and must not count.
-            var hidden = (System.IO.Path.GetDirectoryName(normalized) ?? string.Empty).Replace('\\', '/').Split('/')
-                .FirstOrDefault(segment => segment != "." &&
+            var hidden = Array.Find((System.IO.Path.GetDirectoryName(normalized) ?? string.Empty).Replace('\\', '/').Split('/'),
+                segment => segment != "." &&
                     (segment.StartsWith(".", StringComparison.Ordinal) || segment.EndsWith("~", StringComparison.Ordinal)));
             if (hidden != null)
                 throw new ArgumentException(
@@ -734,29 +743,8 @@ namespace Unity.Pipeline.Editor.Commands.Build
     }
 
     /// <summary>
-    /// Keeps a Build Profile's file in step with Undo and Redo of an <c>edit_build_profile</c> edit
-    /// (AUTHAPI-82). The command saves its edit straight away, but Undo only restores the profile in
-    /// memory, which would leave the file holding the change the user just undid until the project is
-    /// next saved — visible to a command-line build or a teammate's pull.
-    /// <para>
-    /// Each edit records its Undo group and the profile it touched. After an undo or redo of group G, the
-    /// recorded profiles in groups G and later that are dirty are saved. "G and later" is what makes a
-    /// <c>batch</c> work: it collapses its operations' groups into its own first group, and the collapsed
-    /// step carries a single name, so one undo can revert several profiles that no step name could list.
-    /// Later groups were undone before G could be, and saved then, so only a profile this undo or redo
-    /// changed is dirty; other profiles with unsaved changes of their own are never written.
-    /// </para>
-    /// <para>
-    /// Only each profile's latest edit group is kept. A profile qualifies for group G exactly when it has
-    /// some edit in G or later, which is exactly when its latest edit is in G or later — so the latest
-    /// answers every query the full history would. That bounds the record by the number of profiles rather
-    /// than the number of edits, with nothing to evict: dropping entries by count could forget an edit
-    /// still on the undo stack.
-    /// </para>
-    /// <para>
-    /// The record lives in <see cref="SessionState"/>, which, like the undo stack, survives a domain reload
-    /// and ends with the Editor session.
-    /// </para>
+    /// Saves a Build Profile's file after Undo or Redo of an <c>edit_build_profile</c> edit, since Undo
+    /// restores the profile only in memory. Each profile's latest edit group is kept in SessionState.
     /// </summary>
     [InitializeOnLoad]
 #if UNITY_6000_5_OR_NEWER
@@ -779,12 +767,23 @@ namespace Unity.Pipeline.Editor.Commands.Build
             // higher group can only widen the set of profiles saved — never drop one still on the stack.
             latest[profileGuid] = latest.TryGetValue(profileGuid, out var existing) ? Math.Max(existing, undoGroup) : undoGroup;
 
-            SessionState.SetString(SessionKey, string.Join("\n", latest.Select(r => $"{r.Value}:{r.Key}")));
+            var lines = new List<string>(latest.Count);
+            foreach (var r in latest)
+                lines.Add($"{r.Value}:{r.Key}");
+            SessionState.SetString(SessionKey, string.Join("\n", lines));
         }
 
         /// <summary>The profiles edited in Undo group <paramref name="undoGroup"/> or later.</summary>
-        internal static IEnumerable<string> ProfilesFromGroup(int undoGroup) =>
-            LatestGroups().Where(r => r.Value >= undoGroup).Select(r => r.Key);
+        internal static IEnumerable<string> ProfilesFromGroup(int undoGroup)
+        {
+            var profiles = new List<string>();
+            foreach (var r in LatestGroups())
+            {
+                if (r.Value >= undoGroup)
+                    profiles.Add(r.Key);
+            }
+            return profiles;
+        }
 
         /// <summary>How many profiles the record holds; for tests.</summary>
         internal static int RecordCount => LatestGroups().Count;

@@ -3,11 +3,6 @@ using Newtonsoft.Json;
 
 namespace Unity.Pipeline.Editor.Commands.Batch
 {
-    /// <summary>
-    /// Result envelope for the <c>batch</c> command (AUTHAPI-27). Carries a per-operation result in
-    /// input order, how many ops were applied, whether a transactional rollback occurred, and the
-    /// Editor Undo group the whole batch collapsed into.
-    /// </summary>
     sealed class BatchResult
     {
         /// <summary>Per-operation results, in the same order as the input operations.</summary>

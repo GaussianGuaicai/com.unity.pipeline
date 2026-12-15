@@ -5,13 +5,6 @@ using UnityEngine;
 
 namespace Unity.Pipeline.Editor
 {
-    /// <summary>
-    /// One-time notice for projects still carrying the pre-AUTHAPI-66 EditorPipelineManager.asset.
-    /// The editor server's configuration now lives in ProjectSettings/, and that asset is inert —
-    /// it is not migrated (the package is experimental, same call as the RuntimePipelineManager
-    /// migration removed in 0573c8c6), so the only thing owed to the user is being told once that
-    /// it does nothing and can be deleted.
-    /// </summary>
     static class EditorPipelineLegacyAssetNotice
     {
         // SessionState, not EditorPrefs: survives domain reloads so a recompile does not re-nag,
@@ -32,22 +25,13 @@ namespace Unity.Pipeline.Editor
             EditorApplication.delayCall += () =>
             {
                 if (TryBuildMessage(FindLegacyAssetPaths(), out var message))
-                    Debug.LogWarning(message);
+                    PipelineLog.Warning(message);
             };
         }
 
         /// <summary>
-        /// Every saved <see cref="EditorPipelineConfig"/> asset in the project — all of which are
-        /// legacy by definition, since the settings now live in ProjectSettings/ and nothing creates
-        /// such an asset any more.
-        ///
-        /// Searched by type rather than by file name, because the pre-AUTHAPI-66 loader resolved the
-        /// asset with `FindAssets("t:EditorPipelineManager")`: a user could rename or move the
-        /// generated asset and it stayed effective, so `Assets/Config/MyEditorServer.asset` is just
-        /// as much a legacy settings asset as one still called EditorPipelineManager.asset, and has
-        /// to be reported too.
+        /// Searched by type, not file name, because the legacy loader also found renamed or moved assets.
         /// </summary>
-        /// <returns>Asset paths of every persisted config asset; empty when there are none.</returns>
         internal static string[] FindLegacyAssetPaths()
         {
             var guids = AssetDatabase.FindAssets($"t:{nameof(EditorPipelineConfig)}");

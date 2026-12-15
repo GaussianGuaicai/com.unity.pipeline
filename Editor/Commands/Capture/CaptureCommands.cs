@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json;
 using Unity.Pipeline.Commands;
@@ -14,16 +13,7 @@ using Object = UnityEngine.Object;
 namespace Unity.Pipeline.Editor.Commands.Capture
 {
     /// <summary>
-    /// Visual-feedback commands (CLI-199): render the composited game view, a specific camera, or the
-    /// Scene View to a PNG and return it base64-encoded, so an agent can "see" the editor without a
-    /// display. The default game-view source is the screen — the game view's own render target, which
-    /// is what the Game window actually shows, including Screen Space - Overlay UI (HUDs) that never
-    /// renders through a camera. Optionally writes the PNG to a file: relative paths resolve from the
-    /// project root, absolute paths are used as-is, and only a file under Assets/ is imported.
-    ///
-    /// Captures require a GPU. Batchmode has one unless the Editor runs with -nographics, where the
-    /// device type is <see cref="GraphicsDeviceType.Null"/> and the commands throw so callers get a
-    /// clear message instead of an empty image.
+    /// Captures need a GPU; under -nographics the commands throw instead of returning an empty image.
     /// </summary>
     static class CaptureCommands
     {
@@ -260,8 +250,7 @@ namespace Unity.Pipeline.Editor.Commands.Capture
             var target = FindEditorWindow(windows, window);
             if (target == null)
             {
-                var open = windows.Where(IsDrawable).Select(w => w.titleContent.text).Where(t => !string.IsNullOrEmpty(t))
-                    .Distinct().OrderBy(t => t, StringComparer.OrdinalIgnoreCase);
+                var open = OpenWindowTitles(windows);
                 cmd.Log.Error($"No open Editor window matched '{window}' by title or type name. Open windows: {string.Join(", ", open)}.");
                 return ExitCode.NotFound;
             }
@@ -287,7 +276,7 @@ namespace Unity.Pipeline.Editor.Commands.Capture
         private static CaptureResult CaptureWindow(UnityEditor.EditorWindow target, IEnumerable<UnityEditor.EditorWindow> windows,
             string source, string savePath, bool includeInlineImage, int maxResolution)
         {
-            var previousFront = target.hasFocus ? null : windows.FirstOrDefault(w => w != target && w.hasFocus && SameHost(w, target));
+            var previousFront = target.hasFocus ? null : FocusedOnSameHost(windows, target);
             target.ShowTab();
             RepaintImmediately(target);
             try
@@ -310,6 +299,37 @@ namespace Unity.Pipeline.Editor.Commands.Capture
             => typeof(UnityEditor.EditorWindow).GetField("m_Parent", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?.GetValue(window) as Object;
 
+        private static UnityEditor.EditorWindow FocusedOnSameHost(IEnumerable<UnityEditor.EditorWindow> windows, UnityEditor.EditorWindow target)
+        {
+            foreach (var w in windows)
+            {
+                if (w != target && w.hasFocus && SameHost(w, target))
+                    return w;
+            }
+            return null;
+        }
+
+        // Distinct titles of the drawable windows, sorted case-insensitively; equal-ignoring-case titles keep their first-seen order.
+        private static List<string> OpenWindowTitles(UnityEditor.EditorWindow[] windows)
+        {
+            var seen = new HashSet<string>();
+            var titles = new List<string>();
+            foreach (var w in windows)
+            {
+                if (!IsDrawable(w))
+                    continue;
+                var t = w.titleContent.text;
+                if (string.IsNullOrEmpty(t) || !seen.Add(t))
+                    continue;
+
+                var i = titles.Count;
+                while (i > 0 && StringComparer.OrdinalIgnoreCase.Compare(titles[i - 1], t) > 0)
+                    i--;
+                titles.Insert(i, t);
+            }
+            return titles;
+        }
+
         private static bool SameHost(UnityEditor.EditorWindow a, UnityEditor.EditorWindow b)
         {
             var host = HostView(a);
@@ -325,12 +345,19 @@ namespace Unity.Pipeline.Editor.Commands.Capture
         internal static UnityEditor.EditorWindow FindEditorWindow(IEnumerable<UnityEditor.EditorWindow> windows, string window)
         {
             var name = window.Trim();
-            return windows
-                .Where(IsDrawable)
-                .Where(w => string.Equals(w.titleContent?.text, name, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(w.GetType().Name, name, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(w => w.hasFocus)
-                .FirstOrDefault();
+            UnityEditor.EditorWindow first = null;
+            foreach (var w in windows)
+            {
+                if (!IsDrawable(w)
+                    || !(string.Equals(w.titleContent?.text, name, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(w.GetType().Name, name, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                if (w.hasFocus)
+                    return w;
+                if (first == null)
+                    first = w;
+            }
+            return first;
         }
 
         // A window with no host view is closed or not shown yet: it has nothing to draw.
@@ -463,16 +490,6 @@ namespace Unity.Pipeline.Editor.Commands.Capture
             }
         }
 
-        /// <summary>
-        /// Shared capture core. Renders at the requested (clamped) size via <paramref name="renderPng"/>
-        /// and writes the file when <paramref name="savePath"/> is set. The image is inlined as base64
-        /// only when there is no file, or on <paramref name="includeInlineImage"/> — an output-path result
-        /// is otherwise path-only, so agent tool results stay small (AUTHAPI-8).
-        /// <paramref name="maxResolution"/> caps the inline image's longest edge (no-op when no inline
-        /// image is returned); the saved file keeps the requested resolution. <paramref name="renderPng"/>
-        /// is the source-specific encoder — the game view's render target (source=screen, incl.
-        /// overlay canvases) or an off-screen camera render (source=camera / scene view).
-        /// </summary>
         private static CaptureResult Capture(Func<int, int, byte[]> renderPng, string source,
             int width, int height, string savePath, bool includeInlineImage, int maxResolution)
         {
@@ -548,15 +565,16 @@ namespace Unity.Pipeline.Editor.Commands.Capture
             {
                 // Camera.allCameras only includes enabled cameras; also scan all loaded cameras so a
                 // disabled-but-named camera can still be targeted explicitly.
-                var byName = Camera.allCameras.FirstOrDefault(c => c.name == name)
-                    ?? PipelineUtils.FindObjectsByType<Camera>().FirstOrDefault(c => c.name == name);
+                var byName = Array.Find(Camera.allCameras, c => c.name == name)
+                    ?? Array.Find(PipelineUtils.FindObjectsByType<Camera>(), c => c.name == name);
                 return byName;
             }
 
             if (Camera.main != null)
                 return Camera.main;
 
-            return Camera.allCameras.FirstOrDefault();
+            var cameras = Camera.allCameras;
+            return cameras.Length > 0 ? cameras[0] : null;
         }
 
         /// <summary>
@@ -660,8 +678,8 @@ namespace Unity.Pipeline.Editor.Commands.Capture
         /// the render target's size: an active Screen Space - Overlay canvas, or a UI Toolkit document.
         /// </summary>
         internal static bool HasOverlayUi()
-            => PipelineUtils.FindObjectsByType<Canvas>().Any(c => c.isActiveAndEnabled && c.isRootCanvas && c.renderMode == RenderMode.ScreenSpaceOverlay)
-               || PipelineUtils.FindObjectsByType<UnityEngine.UIElements.UIDocument>().Any(d => d.isActiveAndEnabled);
+            => Array.Exists(PipelineUtils.FindObjectsByType<Canvas>(), c => c.isActiveAndEnabled && c.isRootCanvas && c.renderMode == RenderMode.ScreenSpaceOverlay)
+               || Array.Exists(PipelineUtils.FindObjectsByType<UnityEngine.UIElements.UIDocument>(), d => d.isActiveAndEnabled);
 
         /// <summary>
         /// Capture the composited game view — including Screen Space - Overlay canvases and other
@@ -813,7 +831,7 @@ namespace Unity.Pipeline.Editor.Commands.Capture
 
             // Show() makes a window restored invisible from a saved layout visible again (GetWindow only
             // does that when it also takes focus); ShowTab() brings a background tab to the front.
-            var previousFront = window.hasFocus ? null : windows.FirstOrDefault(w => w != window && w.hasFocus && SameHost(w, window));
+            var previousFront = window.hasFocus ? null : FocusedOnSameHost(windows, window);
             window.Show();
             window.ShowTab();
             var rendersInGui = (RendersInGuiProbe ?? RendersInGui)();
@@ -852,7 +870,7 @@ namespace Unity.Pipeline.Editor.Commands.Capture
                 return main;
 
             var viewType = playModeViewType ?? gameViewType;
-            return viewType == null ? null : windows.FirstOrDefault(w => viewType.IsInstanceOfType(w) && IsDrawable(w));
+            return viewType == null ? null : Array.Find(windows, w => viewType.IsInstanceOfType(w) && IsDrawable(w));
         }
 
         /// <summary>Replaces <see cref="RendersInGui"/> in tests; null uses the Editor's own answer.</summary>
@@ -1058,11 +1076,6 @@ namespace Unity.Pipeline.Editor.Commands.Capture
             => Directory.Exists(directory.ToUpperInvariant()) && Directory.Exists(directory.ToLowerInvariant());
     }
 
-    /// <summary>
-    /// Result of a capture command: the rendered dimensions, the source, the absolute path
-    /// the PNG was written to (null when not saved), and the base64 payload — omitted from the JSON
-    /// when an output-path result is path-only (AUTHAPI-8).
-    /// </summary>
     [Serializable]
     class CaptureResult
     {

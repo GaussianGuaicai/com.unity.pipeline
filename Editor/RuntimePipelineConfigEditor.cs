@@ -178,7 +178,7 @@ namespace Unity.Pipeline.Editor
                 if (GUILayout.Button(summary == null ? "Generate link.xml" : "Regenerate link.xml"))
                 {
                     var stats = MethodReloadLinkXml.Generate();
-                    Debug.Log($"Pipeline: wrote {MethodReloadLinkXml.FileRelativePath} — {stats}");
+                    PipelineLog.Info($"wrote {MethodReloadLinkXml.FileRelativePath} — {stats}");
                 }
                 using (new EditorGUI.DisabledScope(summary == null))
                 {

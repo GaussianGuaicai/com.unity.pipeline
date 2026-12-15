@@ -1,12 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Unity.Pipeline.Commands;
+using Unity.Pipeline.Editor.Commands;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEditor.TestTools.TestRunner.Api;
 using UnityEngine;
 using Newtonsoft.Json;
@@ -44,18 +44,7 @@ namespace Unity.Pipeline.Editor.Testing
             $"{CommandNames.TestRun} --mode editor --async-tests true, then poll {CommandNames.TestStatus} for the results.";
 
         /// <summary>Stops a Test Framework run by id. Tests replace it to see which run is stopped.</summary>
-        internal static Func<string, bool> s_CancelTestRun = CancelTestRunCompat;
-
-        private static bool CancelTestRunCompat(string runId)
-        {
-            var cancelMethod = typeof(TestRunnerApi).GetMethod(
-                "CancelTestRun",
-                BindingFlags.Public | BindingFlags.Static,
-                null,
-                new[] { typeof(string) },
-                null);
-            return cancelMethod != null && (bool)cancelMethod.Invoke(null, new object[] { runId });
-        }
+        internal static Func<string, bool> s_CancelTestRun = TestRunnerApi.CancelTestRun;
 
         /// <summary>
         /// Execute tests with the given parameters
@@ -66,6 +55,7 @@ namespace Unity.Pipeline.Editor.Testing
         /// <param name="includeExplicit">Whether to include tests/fixtures marked [Explicit].</param>
         /// <param name="asyncMode">Run asynchronously, returning immediately with a status path to poll.</param>
         /// <param name="timeout">Timeout for synchronous execution.</param>
+        /// <param name="save">Save open scenes with unsaved changes before the run, instead of refusing it.</param>
         /// <returns>The test execution response.</returns>
         public static async Task<TestExecutionResponse> ExecuteTestsAsync(
             string mode,
@@ -73,7 +63,8 @@ namespace Unity.Pipeline.Editor.Testing
             TestFilterType filterType,
             bool includeExplicit,
             bool asyncMode,
-            TimeSpan timeout)
+            TimeSpan timeout,
+            bool save = false)
         {
             try
             {
@@ -109,9 +100,12 @@ namespace Unity.Pipeline.Editor.Testing
                         $"playmode --async-tests) and poll the {CommandNames.TestStatus} command for results.");
                 }
 
+                var unsavedError = PrepareScenes(save);
+                if (unsavedError != null)
+                    return CreateUsageErrorResponse(unsavedError);
+
                 var normalizedFilterType = filterType.ToString().ToLowerInvariant();
 
-                // Cancel any previous run
                 InvalidatePreviousRun();
 
                 if (asyncMode)
@@ -128,7 +122,6 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex) when (!(ex is PipelineTimeoutException))
             {
-                Debug.LogError($"[PipelineTestRunner] Error: {ex.Message}");
                 return CreateErrorResponse($"Failed to run tests: {ex.Message}");
             }
         }
@@ -149,7 +142,6 @@ namespace Unity.Pipeline.Editor.Testing
 
             m_ActiveCollector = collector;
 
-            // Set up timeout cancellation
             using (var cts = new CancellationTokenSource(PipelineTimeout.StopBefore(timeout)))
             {
                 try
@@ -167,13 +159,13 @@ namespace Unity.Pipeline.Editor.Testing
                         isSync = true
                     };
                     File.WriteAllText(TestRequestFile, JsonConvert.SerializeObject(request));
+                    AutoTickCommand.KeepTickingForTestRun();
 
                     // Execute tests and wait for completion, or for the timeout: an invalidated
                     // collector never reports the run finished, so the timeout ends the wait.
                     var completionTask = ExecuteTestsInternal(api, collector, testMode, filter, filterType, includeExplicit);
                     var resultAdaptor = await AwaitUnlessCanceled(completionTask, cts.Token);
 
-                    // Build response
                     var duration = (DateTime.UtcNow - startTime).TotalSeconds;
                     var response = new TestExecutionResponse
                     {
@@ -200,13 +192,11 @@ namespace Unity.Pipeline.Editor.Testing
                 catch (OperationCanceledException)
                 {
                     // Back on the main thread here (the timer callback is not), as CancelTestRun needs.
-                    Debug.Log("[PipelineTestRunner] Test execution timed out, cancelling...");
                     InvalidatePreviousRun();
                     throw new PipelineTimeoutException(CommandNames.TestRun, timeout, started: true);
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[PipelineTestRunner] Sync execution error: {ex.Message}");
                     return CreateErrorResponse($"Test execution failed: {ex.Message}");
                 }
                 finally
@@ -234,6 +224,7 @@ namespace Unity.Pipeline.Editor.Testing
                 // Save request to disk (survives domain reloads for PlayMode)
                 var request = new TestRequest
                 {
+                    id = Guid.NewGuid().ToString("N"),
                     filter = filter,
                     filterType = filterType,
                     mode = testMode.ToString(),
@@ -247,6 +238,7 @@ namespace Unity.Pipeline.Editor.Testing
                 if (File.Exists(TestStatusFile))
                     File.Delete(TestStatusFile);
                 DeletePartialFile();
+                AutoTickCommand.KeepTickingForTestRun();
 
                 // Start test execution now, on the main thread (run_tests is MainThreadRequired,
                 // so we are inside the editor update tick that dispatched this command). Must NOT
@@ -269,7 +261,6 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Async setup error: {ex.Message}");
                 return Task.FromResult(CreateErrorResponse($"Failed to start async test execution: {ex.Message}"));
             }
         }
@@ -302,7 +293,6 @@ namespace Unity.Pipeline.Editor.Testing
         {
             var tcs = new TaskCompletionSource<ITestResultAdaptor>();
 
-            // Retrieve test list and filter
             api.RetrieveTestList(testMode, (ITestAdaptor rootTest) =>
             {
                 try
@@ -315,13 +305,12 @@ namespace Unity.Pipeline.Editor.Testing
 
                     if (testNames.Count == 0)
                     {
-                        Debug.Log("[PipelineTestRunner] No tests to run after filtering");
                         var emptyResult = CreateEmptyTestResult();
                         tcs.SetResult(emptyResult);
                         return;
                     }
 
-                    Debug.Log($"[PipelineTestRunner] Running {testNames.Count} tests (explicit tests {(includeExplicit ? "included" : "excluded")})");
+                    PipelineLog.Info($"[PipelineTestRunner] Running {testNames.Count} tests (explicit tests {(includeExplicit ? "included" : "excluded")})");
 
                     var testFilter = new Filter
                     {
@@ -329,15 +318,14 @@ namespace Unity.Pipeline.Editor.Testing
                         testNames = testNames.ToArray()
                     };
 
-                    // Set up completion handling
                     collector.OnRunFinished = () => tcs.SetResult(collector.RootResult);
+                    collector.OnRunFailed = message => tcs.TrySetException(new Exception(message));
 
                     api.RegisterCallbacks(collector);
                     RecordRunId(api.Execute(new ExecutionSettings(testFilter)));
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[PipelineTestRunner] Error during test execution: {ex.Message}");
                     tcs.SetException(ex);
                 }
             });
@@ -369,6 +357,7 @@ namespace Unity.Pipeline.Editor.Testing
                     UnregisterCollector(collector);
                     FinishAsyncRun(CompletedStatus(collector));
                 };
+                collector.OnRunFailed = message => FailAsyncRun(collector, message);
 
                 api.RetrieveTestList(testMode, (ITestAdaptor rootTest) =>
                 {
@@ -403,7 +392,6 @@ namespace Unity.Pipeline.Editor.Testing
                     }
                     catch (Exception ex)
                     {
-                        Debug.LogError($"[PipelineTestRunner] Async run setup error: {ex.Message}");
                         WriteStatusFile(new { status = "error", message = ex.Message });
                         CleanupRequestFile();
                         UnregisterCollector(collector);
@@ -412,7 +400,6 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Async execution error: {ex.Message}");
                 WriteStatusFile(new { status = "error", message = ex.Message });
                 CleanupRequestFile();
                 UnregisterCollector(collector);
@@ -446,12 +433,12 @@ namespace Unity.Pipeline.Editor.Testing
                     UnregisterCollector(collector);
                     FinishAsyncRun(CompletedStatus(collector));
                 };
+                collector.OnRunFailed = message => FailAsyncRun(collector, message);
 
                 api.RegisterCallbacks(collector);
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Failed to reattach result collector: {ex.Message}");
                 WriteStatusFile(new { status = "error", message = ex.Message });
                 CleanupRequestFile();
                 UnregisterCollector(collector);
@@ -477,12 +464,11 @@ namespace Unity.Pipeline.Editor.Testing
                     // The reload dropped the synchronous request, so its results can't be returned.
                     // Say so through the status command instead of reporting no run at all.
                     // Keep the request file: it names the run, which test cancel or the next run stops.
-                    Debug.LogWarning($"[PipelineTestRunner] {SyncRunInterruptedMessage}");
                     WriteStatusFile(new { status = "error", message = SyncRunInterruptedMessage });
                     return;
                 }
 
-                Debug.Log("[PipelineTestRunner] Reattaching result collector after domain reload");
+                PipelineLog.Info("[PipelineTestRunner] Reattaching result collector after domain reload");
 
                 // The Unity Test Framework (TestJobDataHolder) auto-resumes the in-flight PlayMode
                 // run after a play-mode domain reload. We must NOT start a new run here: re-calling
@@ -495,7 +481,6 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Failed to resume tests: {ex.Message}");
                 WriteStatusFile(new { status = "error", message = $"Failed to resume tests: {ex.Message}" });
                 CleanupRequestFile();
             }
@@ -552,14 +537,12 @@ namespace Unity.Pipeline.Editor.Testing
             // Only collect leaf tests (actual test methods, not fixtures/suites)
             if (!test.HasChildren && test.IsSuite == false)
             {
-                // Apply user filter
                 if (!ShouldIncludeTest(test, filter, filterType))
                     return;
 
                 testNames.Add(test.FullName);
             }
 
-            // Recurse into children
             if (test.Children != null)
             {
                 foreach (var child in test.Children)
@@ -580,11 +563,11 @@ namespace Unity.Pipeline.Editor.Testing
                 return true;
 
             var method = test.Method?.MethodInfo;
-            if (method != null && method.GetCustomAttributes(true).Any(a => a.GetType().Name == "ExplicitAttribute"))
+            if (method != null && Array.Exists(method.GetCustomAttributes(true), a => a.GetType().Name == "ExplicitAttribute"))
                 return true;
 
             var type = test.TypeInfo?.Type;
-            if (type != null && type.GetCustomAttributes(true).Any(a => a.GetType().Name == "ExplicitAttribute"))
+            if (type != null && Array.Exists(type.GetCustomAttributes(true), a => a.GetType().Name == "ExplicitAttribute"))
                 return true;
 
             return false;
@@ -598,7 +581,7 @@ namespace Unity.Pipeline.Editor.Testing
             switch (filterType)
             {
                 case "assembly":
-                    var assemblyName = test.TypeInfo?.Assembly?.GetName()?.Name;
+                    var assemblyName = PipelineUtils.GetAssemblyName(test.TypeInfo?.Assembly);
                     return assemblyName != null &&
                            assemblyName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
 
@@ -608,7 +591,7 @@ namespace Unity.Pipeline.Editor.Testing
 
                 case "category":
                     return test.Categories != null &&
-                           test.Categories.Any(c => c.Equals(filter, StringComparison.OrdinalIgnoreCase));
+                           Array.Exists(test.Categories, c => c.Equals(filter, StringComparison.OrdinalIgnoreCase));
 
                 default:
                     return true;
@@ -625,14 +608,14 @@ namespace Unity.Pipeline.Editor.Testing
             {
                 m_ActiveCollector.Cancel();
                 UnregisterCollector(m_ActiveCollector);
-                Debug.Log("[PipelineTestRunner] Invalidated previous test run");
+                PipelineLog.Info("[PipelineTestRunner] Invalidated previous test run");
             }
 
             // After a domain reload the static is gone, but the request file still names the run.
             var runId = s_ActiveRunId ?? ReadRequest()?.runId;
             s_ActiveRunId = null;
             if (!string.IsNullOrEmpty(runId) && s_CancelTestRun(runId))
-                Debug.Log("[PipelineTestRunner] Cancelled the previous test run in the Test Framework");
+                PipelineLog.Info("[PipelineTestRunner] Cancelled the previous test run in the Test Framework");
         }
 
         /// <summary>Remembers the Test Framework's id for the run just started, in memory and in the request file.</summary>
@@ -669,41 +652,16 @@ namespace Unity.Pipeline.Editor.Testing
         {
             if (collector != null)
             {
-                try { UnregisterTestCallbackCompat(collector); }
+                try { TestRunnerApi.UnregisterTestCallback(collector); }
                 catch (Exception ex)
                 {
-                    Debug.LogWarning($"[PipelineTestRunner] Could not unregister collector: {ex.Message}");
+                    PipelineLog.Warning($"[PipelineTestRunner] Could not unregister collector: {ex.Message}");
                 }
             }
 
             if (ReferenceEquals(m_ActiveCollector, collector))
             {
                 m_ActiveCollector = null;
-            }
-        }
-
-        private static void UnregisterTestCallbackCompat(ICallbacks collector)
-        {
-            var staticUnregister = typeof(TestRunnerApi).GetMethod(
-                "UnregisterTestCallback",
-                BindingFlags.Public | BindingFlags.Static,
-                null,
-                new[] { typeof(ICallbacks) },
-                null);
-            if (staticUnregister != null)
-            {
-                staticUnregister.Invoke(null, new object[] { collector });
-                return;
-            }
-
-            var api = ScriptableObject.CreateInstance<TestRunnerApi>();
-            try
-            {
-                api.UnregisterCallbacks(collector);
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(api);
             }
         }
 
@@ -719,6 +677,65 @@ namespace Unity.Pipeline.Editor.Testing
                 Summary = new TestSummary(),
                 ExecutedAt = DateTime.UtcNow
             };
+        }
+
+        /// <summary>
+        /// Before every run, the Test Framework asks to save open scenes with unsaved changes, in a modal
+        /// dialog that blocks the Editor until someone clicks it. It also closes Prefab Mode and, after the
+        /// run, puts the prefab file back as it was, even when its changes were saved. Refuse such a run up
+        /// front, or, when <paramref name="save"/> is set, save the changes and close Prefab Mode first.
+        /// </summary>
+        /// <returns>Why the run cannot start, or null when it can.</returns>
+        internal static string PrepareScenes(bool save)
+        {
+            var (dirtyScenes, dirtyStage, unsaved) = EditorQuit.CollectUnsaved();
+            var prefabMode = PrefabStageUtility.GetCurrentPrefabStage();
+            if (unsaved.Count == 0 && prefabMode == null)
+                return null;
+
+            if (save)
+            {
+                try
+                {
+                    EditorQuit.Save(dirtyScenes, dirtyStage, "", "No tests were run.");
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return ex.Message;
+                }
+
+                // Closing Prefab Mode before the run keeps the Test Framework from reverting the prefab.
+                if (prefabMode != null)
+                    StageUtility.GoToMainStage();
+                return null;
+            }
+
+            // The open prefab is named once, under Prefab Mode; CollectUnsaved lists a dirty stage last.
+            var unsavedScenes = dirtyStage != null ? unsaved.GetRange(0, Math.Max(0, unsaved.Count - 1)) : unsaved;
+            var problems = new List<string>();
+            var effects = new List<string>();
+            var fixes = new List<string>();
+            if (unsavedScenes.Count > 0)
+                problems.Add($"there are unsaved changes ({string.Join(", ", unsavedScenes)})");
+            if (prefabMode != null)
+                problems.Add($"Prefab Mode is open ({prefabMode.assetPath}){(dirtyStage != null ? " with unsaved changes" : "")}");
+            if (unsaved.Count > 0)
+            {
+                effects.Add("stop on a save prompt");
+                fixes.Add("save the changes");
+            }
+            if (prefabMode != null)
+            {
+                effects.Add("close Prefab Mode and revert the prefab");
+                fixes.Add("close Prefab Mode");
+            }
+
+            // Neither --save nor editor save_all can save a scene that has never been saved.
+            var saveUntitledFirst = dirtyScenes.Exists(s => string.IsNullOrEmpty(s.path))
+                ? $"Save each untitled scene to a path first ({EditorQuit.SaveUntitledHint}), then run"
+                : "Run";
+            return $"Cannot run tests: {string.Join(" and ", problems)}. The Test Framework would {string.Join(", or ", effects)}. " +
+                $"{saveUntitledFirst} '{CommandNames.TestRun} --save' to {string.Join(" and ", fixes)} — no tests were run.";
         }
 
         private static TestExecutionResponse CreateUsageErrorResponse(string message)
@@ -763,13 +780,13 @@ namespace Unity.Pipeline.Editor.Testing
 
                 if (disrupted)
                 {
-                    Debug.Log("[PipelineTestRunner] Live server was disrupted during the test run — restarting it.");
+                    PipelineLog.Info("[PipelineTestRunner] Live server was disrupted during the test run — restarting it.");
                     PipelineServerStartup.RestartServer();
                 }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[PipelineTestRunner] Live server restore check failed: {ex.Message}");
+                PipelineLog.Warning($"[PipelineTestRunner] Live server restore check failed: {ex.Message}");
             }
         }
 
@@ -799,9 +816,16 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Failed to collect results: {ex.Message}");
                 return JObject.FromObject(new { status = "error", message = ex.Message });
             }
+        }
+
+        /// <summary>Ends an async run the Test Framework failed, which it never reports finished.</summary>
+        private static void FailAsyncRun(TestResultCollector collector, string message)
+        {
+            RestoreLiveServerIfDisrupted();
+            UnregisterCollector(collector);
+            FinishAsyncRun(JObject.FromObject(new { status = "error", message }));
         }
 
         /// <summary>
@@ -820,9 +844,12 @@ namespace Unity.Pipeline.Editor.Testing
                 request.mode = TestMode.PlayMode.ToString();
                 request.runId = null;
                 File.WriteAllText(TestRequestFile, JsonConvert.SerializeObject(request));
-                // Started on the next editor update, outside the finished run's callbacks.
-                EditorApplication.delayCall += () =>
+                // Started on the next editor update, outside the finished run's callbacks. Not through
+                // delayCall, which Unity holds while the Editor is unfocused.
+                EditorApplication.CallbackFunction startPlayModeHalf = null;
+                startPlayModeHalf = () =>
                 {
+                    EditorApplication.update -= startPlayModeHalf;
                     // test cancel, or a newer run, may have ended this one in the meantime.
                     var current = ReadRequest();
                     if (current == null || !current.allModes || current.mode != TestMode.PlayMode.ToString()
@@ -830,6 +857,7 @@ namespace Unity.Pipeline.Editor.Testing
                         return;
                     StartAsyncTestExecution(TestMode.PlayMode, current.filter, current.filterType, current.includeExplicit);
                 };
+                EditorApplication.update += startPlayModeHalf;
                 return;
             }
 
@@ -853,7 +881,7 @@ namespace Unity.Pipeline.Editor.Testing
             }
             catch (Exception ex) when (ex is IOException || ex is JsonException)
             {
-                Debug.LogWarning($"[PipelineTestRunner] Failed to read the EditMode results: {ex.Message}");
+                PipelineLog.Warning($"[PipelineTestRunner] Failed to read the EditMode results: {ex.Message}");
                 return status;
             }
 
@@ -865,7 +893,9 @@ namespace Unity.Pipeline.Editor.Testing
                 summary[key] = ((int?)partial["summary"]?[key] ?? 0) + ((int?)status["summary"]?[key] ?? 0);
 
             var results = new JArray();
-            foreach (var r in (partial["results"] as JArray ?? new JArray()).Concat(status["results"] as JArray ?? new JArray()))
+            foreach (var r in partial["results"] as JArray ?? new JArray())
+                results.Add(r);
+            foreach (var r in status["results"] as JArray ?? new JArray())
                 results.Add(r);
 
             return new JObject
@@ -882,15 +912,23 @@ namespace Unity.Pipeline.Editor.Testing
             try { if (File.Exists(TestPartialFile)) File.Delete(TestPartialFile); } catch { }
         }
 
+        /// <summary>The id of the asynchronous run in flight, or null when none is.</summary>
+        internal static string CurrentRunId => ReadRequest()?.id;
+
+        /// <summary>Writes the status of the run in flight, stamped with its id.</summary>
         private static void WriteStatusFile(object data)
         {
             try
             {
-                File.WriteAllText(TestStatusFile, JsonConvert.SerializeObject(data, Formatting.Indented));
+                var status = JObject.FromObject(data);
+                var id = CurrentRunId;
+                if (id != null)
+                    status["id"] = id;
+                File.WriteAllText(TestStatusFile, status.ToString(Formatting.Indented));
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[PipelineTestRunner] Failed to write status file: {ex.Message}");
+                PipelineLog.Warning($"[PipelineTestRunner] Failed to write status file: {ex.Message}");
             }
         }
 
@@ -909,7 +947,13 @@ namespace Unity.Pipeline.Editor.Testing
             if (File.Exists(TestStatusFile))
                 return File.ReadAllText(TestStatusFile);
             if (File.Exists(TestRequestFile))
-                return JsonConvert.SerializeObject(new { status = "running" });
+            {
+                var running = new JObject { ["status"] = "running" };
+                var id = CurrentRunId;
+                if (id != null)
+                    running["id"] = id;
+                return running.ToString(Formatting.None);
+            }
             return null;
         }
 
@@ -940,11 +984,10 @@ namespace Unity.Pipeline.Editor.Testing
 
             if (wasPlayMode && EditorApplication.isPlaying)
             {
-                Debug.Log("[PipelineTestRunner] Exiting play mode to cancel PlayMode tests");
+                PipelineLog.Info("[PipelineTestRunner] Exiting play mode to cancel PlayMode tests");
                 EditorApplication.ExitPlaymode();
             }
 
-            Debug.Log("[PipelineTestRunner] Test run cancelled");
             return new CancelTestsResult("cancelled", "Test run cancelled.");
         }
 
@@ -966,6 +1009,8 @@ namespace Unity.Pipeline.Editor.Testing
         [Serializable]
         private class TestRequest
         {
+            /// <summary>The asynchronous run's id, which its operation handle and status carry.</summary>
+            public string id;
             public string filter;
             public string filterType;
             public string mode;

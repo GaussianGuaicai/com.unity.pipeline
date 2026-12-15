@@ -160,6 +160,16 @@ namespace Unity.Pipeline
 #endif
         }
 
+        /// <summary>
+        /// An assembly's simple name. Use it instead of <c>GetName().Name</c> when scanning loaded
+        /// assemblies: on Windows, <c>GetName()</c> builds the code base of an assembly loaded from
+        /// bytes from the working directory in the ANSI code page, and throws when that isn't valid UTF-8.
+        /// </summary>
+        /// <param name="assembly">The assembly to name.</param>
+        /// <returns>The assembly's simple name, or null for a null assembly.</returns>
+        internal static string GetAssemblyName(System.Reflection.Assembly assembly) =>
+            assembly == null ? null : new System.Reflection.AssemblyName(assembly.FullName).Name;
+
         /// <summary>Load a compiled assembly from raw bytes (used by the method-reload/eval compilers).</summary>
         /// <param name="bytes">The assembly image.</param>
         /// <param name="pdb">The matching portable PDB, if any.</param>
@@ -167,7 +177,18 @@ namespace Unity.Pipeline
         public static System.Reflection.Assembly LoadFromBytes(byte[] bytes, byte[] pdb = null)
         {
 #if UNITY_6000_5_OR_NEWER
-            return UnityEngine.Assemblies.CurrentAssemblies.LoadFromBytes(bytes, pdb);
+            try
+            {
+                return UnityEngine.Assemblies.CurrentAssemblies.LoadFromBytes(bytes, pdb);
+            }
+#pragma warning disable CS0618, UAC0020 // Mono still throws this obsolete type; Assembly.Load is the only other loader.
+            catch (System.ExecutionEngineException e) when (e.Message.StartsWith("String conversion error", System.StringComparison.Ordinal))
+            {
+                // Unity's loader calls GetName() on every loaded assembly, which throws once one was
+                // loaded from bytes under a non-ASCII working directory (see GetAssemblyName).
+                return System.Reflection.Assembly.Load(bytes, pdb);
+            }
+#pragma warning restore CS0618, UAC0020
 #else
             return System.Reflection.Assembly.Load(bytes, pdb);
 #endif
